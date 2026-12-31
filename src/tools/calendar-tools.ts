@@ -7,6 +7,8 @@ import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { normalizeTimeZone, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { listEventOverrides } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
+import { calendarEventColumns, calendarSchemaReady, defaultCalendarUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { insertCalendarEvent, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { chunkIds } from "../system/lib/calendar/chunks";
 import { DEFAULT_REPEAT_DAYS, normalizeCalendarRepeatDays, normalizeRepeatInterval, normalizeRepeatWeek, normalizeRepeatWeekday, parseCalendarOccurrenceId } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
 import { CUSTOM_DAY_LOCKED, editedTimeZone, keepsCustomRepeat, repeatForToolUpdate, shiftCustomSeries } from "../system/lib/calendar/repeat-fields";
@@ -60,7 +62,8 @@ function dates(start: string, end: string) {
 }
 
 async function eventsInRange(context: CalendarToolContext, from: Date, to: Date) {
-	return getDb(context.env).select().from(calendarEvents).where(and(eq(calendarEvents.userId, context.user.id), lt(calendarEvents.startsAt, to), or(gte(calendarEvents.endsAt, from), ne(calendarEvents.repeat, "none"))));
+	const ready = await calendarSchemaReady(context.env);
+	return getDb(context.env).select(calendarEventColumns(ready)).from(calendarEvents).where(and(eq(calendarEvents.userId, context.user.id), lt(calendarEvents.startsAt, to), or(gte(calendarEvents.endsAt, from), ne(calendarEvents.repeat, "none")))) as unknown as Promise<(typeof calendarEvents.$inferSelect)[]>;
 }
 
 /** Overrides for a batch of series in one query; the expanders union them with the rule occurrences. */
@@ -117,7 +120,8 @@ export async function runCalendarTool(context: CalendarToolContext, name: Calend
 	}
 	if (name === "get_event") {
 		const occurrence = parseCalendarOccurrenceId(input.eventId as string);
-		const [event] = await db.select().from(calendarEvents).where(and(eq(calendarEvents.userId, context.user.id), eq(calendarEvents.id, occurrence?.seriesId ?? input.eventId as string))).limit(1);
+		const ready = await calendarSchemaReady(context.env);
+		const [event] = await db.select(calendarEventColumns(ready)).from(calendarEvents).where(and(eq(calendarEvents.userId, context.user.id), eq(calendarEvents.id, occurrence?.seriesId ?? input.eventId as string))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
 		if (!event) throw new Error("Event not found");
 		if (!occurrence) return { event };
 		const stored = await listEventOverrides(db, event.id);
@@ -139,8 +143,10 @@ export async function runCalendarTool(context: CalendarToolContext, name: Calend
 		const repeatWeek = normalizeRepeatWeek(input.repeatWeek);
 		if (input.repeat !== "monthly" && (repeatWeekday != null || repeatWeek != null)) throw new Error("Weekday repeats are only valid for monthly events");
 		if (input.repeat === "monthly" && (repeatWeekday == null) !== (repeatWeek == null)) throw new Error("Set both a weekday and a week for this repeat");
-		const event = { id: newId("evt"), userId: context.user.id, title: input.title as string, startsAt, endsAt, description: input.description as string ?? "", location: input.location as string ?? "", timeZone, color: normalizeCalendarColor(input.color as string | undefined), repeat: input.repeat as "none" | "daily" | "weekly" | "monthly" | "weekdays" | "yearly", repeatDays: JSON.stringify(repeatDays), attendees: JSON.stringify(input.attendees ?? []), repeatInterval, repeatWeekday, repeatWeek, repeatAnchorDay: input.repeat === "monthly" ? zonedDateFields(startsAt, timeZone).getUTCDate() : null };
-		await db.insert(calendarEvents).values(event);
+		const eventId = newId("evt");
+		const ready = await calendarSchemaReady(context.env);
+		const event = { id: eventId, userId: context.user.id, title: input.title as string, startsAt, endsAt, description: input.description as string ?? "", location: input.location as string ?? "", timeZone, color: normalizeCalendarColor(input.color as string | undefined), repeat: input.repeat as "none" | "daily" | "weekly" | "monthly" | "weekdays" | "yearly", repeatDays: JSON.stringify(repeatDays), attendees: JSON.stringify(input.attendees ?? []), repeatInterval, repeatWeekday, repeatWeek, repeatAnchorDay: input.repeat === "monthly" ? zonedDateFields(startsAt, timeZone).getUTCDate() : null, uid: defaultCalendarUid(eventId) };
+		await insertCalendarEvent(db, context.user.id, event, { schemaReady: ready });
 		await recordEventSaved(context.env, context.user.id, event.id, null, event.attendees);
 		return { eventId: event.id, status: "created" };
 	}
@@ -148,7 +154,8 @@ export async function runCalendarTool(context: CalendarToolContext, name: Calend
 		const updates = input.updates as z.infer<typeof update>[];
 		const ids = updates.map((item) => item.eventId);
 		if (new Set(ids).size !== ids.length || ids.some((value) => parseCalendarOccurrenceId(value))) throw new Error("Use unique series IDs for updates");
-		const existing = await Promise.all(ids.map(async (eventId) => (await db.select().from(calendarEvents).where(and(eq(calendarEvents.id, eventId), eq(calendarEvents.userId, context.user.id))).limit(1))[0]));
+		const ready = await calendarSchemaReady(context.env);
+		const existing = await Promise.all(ids.map(async (eventId) => (await db.select(calendarEventColumns(ready)).from(calendarEvents).where(and(eq(calendarEvents.id, eventId), eq(calendarEvents.userId, context.user.id))).limit(1))[0] as typeof calendarEvents.$inferSelect | undefined));
 		if (existing.some((row) => !row)) throw new Error("Event not found");
 		for (const [index, item] of updates.entries()) {
 			const row = existing[index]!;
@@ -174,7 +181,7 @@ export async function runCalendarTool(context: CalendarToolContext, name: Calend
 			const effectiveInterval = repeatFields.repeat === "weekdays" || repeatFields.repeat === "custom" ? 1 : item.repeatInterval !== undefined ? normalizeRepeatInterval(item.repeatInterval) : normalizeRepeatInterval(row.repeatInterval);
 			const effectiveWeekday = repeatFields.repeat === "monthly" ? (item.repeatWeekday !== undefined ? normalizeRepeatWeekday(item.repeatWeekday) : normalizeRepeatWeekday(row.repeatWeekday)) : null;
 			const effectiveWeek = repeatFields.repeat === "monthly" ? (item.repeatWeek !== undefined ? normalizeRepeatWeek(item.repeatWeek) : normalizeRepeatWeek(row.repeatWeek)) : null;
-			await db.update(calendarEvents).set({ title: item.title ?? row.title, description: item.description ?? row.description, location: item.location ?? row.location, startsAt, endsAt, timeZone, color: item.color ? normalizeCalendarColor(item.color) : row.color, ...repeatFields, repeatInterval: effectiveInterval, repeatWeekday: effectiveWeekday, repeatWeek: effectiveWeek, ...(shifted ? { excludedOccurrences: shifted.excludedOccurrences } : {}), attendees: item.attendees ? JSON.stringify(item.attendees) : row.attendees, updatedAt: new Date() }).where(and(eq(calendarEvents.id, row.id), eq(calendarEvents.userId, context.user.id)));
+			await updateCalendarEvent(db, { id: row.id, userId: context.user.id }, { title: item.title ?? row.title, description: item.description ?? row.description, location: item.location ?? row.location, startsAt, endsAt, timeZone, color: item.color ? normalizeCalendarColor(item.color) : row.color, ...repeatFields, repeatInterval: effectiveInterval, repeatWeekday: effectiveWeekday, repeatWeek: effectiveWeek, ...(shifted ? { excludedOccurrences: shifted.excludedOccurrences } : {}), attendees: item.attendees ? JSON.stringify(item.attendees) : row.attendees }, { schemaReady: ready, existing: row });
 			if (shifted?.moved) await shiftOverrides(db, context.user.id, row.id, shifted.shift);
 			await recordEventSaved(context.env, context.user.id, row.id, row, item.attendees ? JSON.stringify(item.attendees) : row.attendees);
 		}

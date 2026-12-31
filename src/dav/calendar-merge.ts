@@ -1,10 +1,14 @@
 import { buildVevent, validTimeZone, type FeedEvent } from "../system/lib/calendar/feed";
-import { escapeIcsText, formatIcsUtc, joinIcsLines } from "@mailflare/plugin-sdk/host/lib/calendar/ics";
-import { parseIcsDate, parseProperty } from "@mailflare/plugin-sdk/host/lib/calendar/invite";
+import { escapeIcsText, formatIcsUtc } from "@mailflare/plugin-sdk/host/lib/calendar/ics";
+import { parseIcsDate } from "@mailflare/plugin-sdk/host/lib/calendar/invite";
 import { buildVtimezone } from "../system/lib/calendar/vtimezone";
 import { parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
+import {
+	firstRawProp, isRawComponent, isRawProp, makeRawComponent, makeRawProp, parseRawCalendar, rawChildren, rawPropFromText, rawProps,
+	serializeRawCalendar,
+} from "../system/lib/calendar/jscalendar-ical";
+import type { RawIcsComponent, RawIcsDocument, RawIcsProperty } from "../system/lib/calendar/jscalendar-types";
 import type { CalendarResource, EventRow } from "./calendar-render";
-import { firstProp, readComponent, type Component } from "@mailflare/plugin-sdk/host/lib/dav/content-lines";
 
 /** A row as the VEVENT builder reads it; `excluded` instants are left out of the exclusions (an override row stands in for them). */
 export const feedRow = (row: EventRow, excluded?: Set<number>): FeedEvent => ({
@@ -32,8 +36,6 @@ export async function rowsHash(master: EventRow, overrides: EventRow[]): Promise
 /** The properties the rows own. Everything else a client sent is kept as it was. */
 const MAPPED = new Set(["UID", "DTSTAMP", "LAST-MODIFIED", "SEQUENCE", "SUMMARY", "DESCRIPTION", "LOCATION", "DTSTART", "DTEND", "DURATION", "RRULE", "EXDATE", "STATUS", "ATTENDEE"]);
 
-const serialize = (component: Component): string[] => [`BEGIN:${component.name}`, ...component.props.map((property) => property.raw), ...component.children.flatMap(serialize), `END:${component.name}`];
-const nameOf = (line: string) => parseProperty(line)?.name ?? "";
 const mailto = (value: string) => value.trim().replace(/^mailto:/i, "").toLowerCase();
 const quote = (value: string) => (/[;:,]/.test(value) ? `"${value}"` : value);
 
@@ -46,53 +48,199 @@ function parseJson<T>(value: string | null, fallback: T): T {
 }
 
 /** The ATTENDEE lines for a row: a line the client wrote is kept (its PARTSTAT follows the row), a new guest gets a plain one. */
-function attendeeLines(row: EventRow, stored: Component | undefined): string[] {
+function attendeeProps(row: EventRow, stored: RawIcsComponent | undefined, eol: string): RawIcsProperty[] {
 	const guests = parseJson<string[]>(row.attendees, []);
 	const responses = parseJson<Record<string, string>>(row.attendeeResponses, {});
-	const known = new Map((stored?.props ?? []).filter((property) => property.name === "ATTENDEE").map((property) => [mailto(property.value), property]));
+	const known = new Map<string, RawIcsProperty>();
+	for (const property of stored ? rawProps(stored, "ATTENDEE") : []) {
+		const address = mailto(property.value);
+		if (!known.has(address)) known.set(address, property);
+	}
 	return guests.map((address) => {
 		const status = responses[address]?.toUpperCase();
 		const old = known.get(address);
-		if (!old) return `ATTENDEE;PARTSTAT=${status ?? "NEEDS-ACTION"}:mailto:${address}`;
-		if (!status || (old.params.PARTSTAT ?? "").toUpperCase() === status) return old.raw;
+		if (!old) return rawPropFromText(`ATTENDEE;PARTSTAT=${status ?? "NEEDS-ACTION"}:mailto:${address}`, eol);
+		if (!status || (old.params.PARTSTAT ?? "").toUpperCase() === status) return old;
 		const params = Object.entries({ ...old.params, PARTSTAT: status }).map(([key, value]) => `;${key}=${quote(value)}`).join("");
-		return `ATTENDEE${params}:${old.value}`;
+		return rawPropFromText(`ATTENDEE${params}:${old.value}`, eol);
 	});
 }
 
-/** One VEVENT: the client's lines for what the rows do not own, then the rows' own properties. */
-function mergeEvent(row: EventRow, resource: CalendarResource, stored: Component | undefined, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }): string[] {
-	const generated = buildVevent(feedRow(row, extra.overridden), { stamp: formatIcsUtc(row.updatedAt), recurrenceId, uid: resource.uid, fallbackZone: userZone });
-	// A rule the rows cannot hold (repeat `none`, but the client sent an RRULE) stays exactly as the client wrote it, with its exclusions.
-	const keepRule = row.repeat === "none" && !recurrenceId && !!stored && !!firstProp(stored, "RRULE");
-	const own = generated.slice(1, -1).filter((line) => {
-		const name = nameOf(line);
-		return MAPPED.has(name) && name !== "UID" && !(keepRule && name === "EXDATE");
-	});
-	const keptRecurrence = stored && firstProp(stored, "RECURRENCE-ID") ? [] : generated.filter((line) => nameOf(line) === "RECURRENCE-ID");
-	const lines = ["BEGIN:VEVENT", stored && firstProp(stored, "UID")?.raw || `UID:${resource.uid}`, ...keptRecurrence];
-	for (const property of stored?.props ?? []) if (!MAPPED.has(property.name) || (keepRule && (property.name === "RRULE" || property.name === "EXDATE"))) lines.push(property.raw);
-	lines.push(...own, ...attendeeLines(row, stored), `SEQUENCE:${extra.sequence}`);
-	const alarms = stored?.children.map((child) => ({ ...child })) ?? [];
-	// A reminder set in Mailflare is the first alarm's trigger; without one the client's alarms are left alone.
-	if (extra.alarm && row.reminderMinutes !== null) {
-		const trigger = `TRIGGER:${row.reminderMinutes ? `-PT${row.reminderMinutes}M` : "PT0S"}`;
-		const first = alarms.findIndex((child) => child.name === "VALARM");
-		if (first >= 0) alarms[first] = { ...alarms[first], props: [...alarms[first].props.filter((property) => property.name !== "TRIGGER").map((property) => ({ ...property })), { name: "TRIGGER", params: {}, value: trigger.slice(8), raw: trigger }] };
-		else alarms.push({ name: "VALARM", children: [], props: ["ACTION:DISPLAY", `DESCRIPTION:${escapeIcsText(row.title)}`, trigger].map((raw) => ({ ...parseProperty(raw)!, raw })) });
+type DesiredProps = { name: string; props: RawIcsProperty[] };
+
+function generatedLines(row: EventRow, resource: CalendarResource, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }): string[] {
+	return buildVevent(feedRow(row, extra.overridden), { stamp: formatIcsUtc(row.updatedAt), recurrenceId, uid: resource.uid, fallbackZone: userZone });
+}
+
+function desiredProperties(row: EventRow, resource: CalendarResource, stored: RawIcsComponent | undefined, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }, eol: string): { uid: RawIcsProperty | null; recurrenceId: RawIcsComponent["items"][number] | null; desired: DesiredProps[]; attendees: RawIcsProperty[]; sequence: RawIcsProperty; keepRule: boolean } {
+	const lines = generatedLines(row, resource, recurrenceId, userZone, extra);
+	const keepRule = row.repeat === "none" && !recurrenceId && !!stored && !!firstRawProp(stored, "RRULE");
+	const parsed = lines.slice(1, -1).map((line) => rawPropFromText(line, eol));
+	const uid = parsed.find((prop) => prop.name === "UID") ?? null;
+	const recurrence = parsed.find((prop) => prop.name === "RECURRENCE-ID") ?? null;
+	const own = parsed.filter((prop) => MAPPED.has(prop.name) && prop.name !== "UID" && !(keepRule && prop.name === "EXDATE"));
+	const grouped: DesiredProps[] = [];
+	const add = (name: string, props: RawIcsProperty[]) => {
+		if (!props.length) return;
+		const existing = grouped.find((entry) => entry.name === name);
+		if (existing) existing.props.push(...props);
+		else grouped.push({ name, props });
+	};
+	for (const prop of own) add(prop.name, [prop]);
+	return {
+		uid,
+		recurrenceId: stored && firstRawProp(stored, "RECURRENCE-ID") ? null : recurrence,
+		desired: grouped,
+		attendees: attendeeProps(row, stored, eol),
+		sequence: rawPropFromText(`SEQUENCE:${extra.sequence}`, eol),
+		keepRule,
+	};
+}
+
+function updateValarmTrigger(valarm: RawIcsComponent, reminderMinutes: number, eol: string): void {
+	const trigger = makeRawProp("TRIGGER", {}, reminderMinutes ? `-PT${reminderMinutes}M` : "PT0S", eol);
+	const index = valarm.items.findIndex((item) => isRawProp(item) && item.name === "TRIGGER");
+	if (index >= 0) valarm.items[index] = trigger;
+	else {
+		const firstChild = valarm.items.findIndex((item) => isRawComponent(item));
+		valarm.items.splice(firstChild < 0 ? valarm.items.length : firstChild, 0, trigger);
 	}
-	for (const child of alarms) lines.push(...serialize(child));
-	lines.push("END:VEVENT");
-	return lines;
+}
+
+function newValarm(reminderMinutes: number, title: string, eol: string): RawIcsComponent {
+	return makeRawComponent("VALARM", [
+		makeRawProp("ACTION", {}, "DISPLAY", eol),
+		makeRawProp("DESCRIPTION", {}, escapeIcsText(title), eol),
+		makeRawProp("TRIGGER", {}, reminderMinutes ? `-PT${reminderMinutes}M` : "PT0S", eol),
+	], eol);
 }
 
 /**
- * The stored body of a DAV event after a Mailflare-side edit (spec 7.3, second case): the client's own lines are kept, the
- * properties the rows own (summary, description, location, start, end, repeat, exclusions, guests, status) are rewritten
- * from the rows, SEQUENCE goes up by one and LAST-MODIFIED and DTSTAMP are the rows' update time. Override VEVENTs are rebuilt
- * from the override rows, keeping the client's other lines for the same RECURRENCE-ID; overrides whose rows are gone are
- * dropped; a zone the rows now use gets its VTIMEZONE. A first reminder set in Mailflare becomes the first alarm's trigger.
- * Null when the stored text cannot be read, so the caller generates the body from the rows instead.
+ * Merges one VEVENT in place: client lines that the rows do not own keep their exact bytes (folding and line ending
+ * included); the mapped properties are replaced by what the rows say. `stored` may be null for a new override VEVENT.
+ */
+function mergeEventComponent(stored: RawIcsComponent | undefined, row: EventRow, resource: CalendarResource, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }, eol: string): RawIcsComponent {
+	const info = desiredProperties(row, resource, stored, recurrenceId, userZone, extra, eol);
+	const uid = stored && firstRawProp(stored, "UID") ? stored.items.find((item): item is RawIcsProperty => isRawProp(item) && item.name === "UID")! : info.uid;
+	if (!stored) {
+		const items: (RawIcsProperty | RawIcsComponent)[] = [];
+		if (uid) items.push(uid);
+		if (info.recurrenceId && isRawProp(info.recurrenceId)) items.push(info.recurrenceId);
+		for (const entry of info.desired) items.push(...entry.props);
+		items.push(...info.attendees);
+		items.push(info.sequence);
+		return makeRawComponent("VEVENT", items, eol);
+	}
+	const items: (RawIcsProperty | RawIcsComponent | { kind: "junk"; raw: string })[] = [];
+	const inserted = new Set<string>();
+	const desiredByName = new Map(info.desired.map((entry) => [entry.name, entry.props]));
+	const storedHasRecurrence = !!firstRawProp(stored, "RECURRENCE-ID");
+	const storedHasAttendee = !!firstRawProp(stored, "ATTENDEE");
+	let recurrencesInserted = storedHasRecurrence || !info.recurrenceId;
+	let uidSeen = false;
+	const seenValarm = { value: false };
+
+	const pushDesired = (entryName: string) => {
+		if (inserted.has(entryName)) return;
+		const props = desiredByName.get(entryName);
+		if (!props) return;
+		items.push(...props);
+		inserted.add(entryName);
+	};
+
+	for (const item of stored.items) {
+		if (isRawComponent(item)) {
+			if (item.name === "VALARM" && extra.alarm && row.reminderMinutes !== null && !seenValarm.value) {
+				seenValarm.value = true;
+				const copy: RawIcsComponent = { ...item, begin: item.begin, end: item.end, items: [...item.items] };
+				updateValarmTrigger(copy, row.reminderMinutes, eol);
+				items.push(copy);
+			} else {
+				if (item.name === "VALARM" && extra.alarm && row.reminderMinutes !== null) seenValarm.value = true;
+				items.push(item);
+			}
+			continue;
+		}
+		if (!isRawProp(item)) {
+			items.push(item);
+			continue;
+		}
+		const name = item.name;
+		if (name === "UID") {
+			items.push(uid!);
+			uidSeen = true;
+			if (!recurrencesInserted && info.recurrenceId && isRawProp(info.recurrenceId)) {
+				items.push(info.recurrenceId);
+				recurrencesInserted = true;
+			}
+			continue;
+		}
+		if (name === "RECURRENCE-ID") {
+			if (storedHasRecurrence) items.push(item);
+			recurrencesInserted = true;
+			continue;
+		}
+		if (name === "ATTENDEE") {
+			if (!inserted.has("ATTENDEE")) {
+				items.push(...info.attendees);
+				inserted.add("ATTENDEE");
+			}
+			continue;
+		}
+		if (info.keepRule && (name === "RRULE" || name === "EXDATE")) {
+			items.push(item);
+			continue;
+		}
+		if (MAPPED.has(name)) {
+			if (desiredByName.has(name)) pushDesired(name);
+			continue;
+		}
+		items.push(item);
+	}
+	if (!uidSeen && uid) items.unshift(uid);
+	if (!storedHasAttendee && info.attendees.length) {
+		const insertAt = items.findIndex((item) => isRawComponent(item));
+		items.splice(insertAt < 0 ? items.length : insertAt, 0, ...info.attendees);
+		inserted.add("ATTENDEE");
+	}
+	const remaining: RawIcsProperty[] = [];
+	for (const entry of info.desired) {
+		if (inserted.has(entry.name)) continue;
+		if (stored && entry.name === "UID" && uid) continue;
+		remaining.push(...entry.props);
+		inserted.add(entry.name);
+	}
+	if (!storedHasRecurrence && recurrencesInserted && info.recurrenceId && isRawProp(info.recurrenceId) && !items.some((entry) => isRawProp(entry) && entry.name === "RECURRENCE-ID")) {
+		const afterUid = items.findIndex((entry) => isRawProp(entry) && entry.name === "UID");
+		items.splice(afterUid >= 0 ? afterUid + 1 : 0, 0, info.recurrenceId);
+	}
+	remaining.push(info.sequence);
+	const firstChild = items.findIndex((entry) => isRawComponent(entry));
+	const insertAt = firstChild < 0 ? items.length : firstChild;
+	items.splice(insertAt, 0, ...remaining);
+	if (extra.alarm && row.reminderMinutes !== null && !seenValarm.value) {
+		const alarm = newValarm(row.reminderMinutes, row.title, eol);
+		items.push(alarm);
+	}
+	return { name: "VEVENT", begin: stored.begin, end: stored.end, items };
+}
+
+function componentFromVtimezone(zone: string, year: number, eol: string): RawIcsComponent | null {
+	const lines = buildVtimezone(zone, year);
+	const wrapped = `${["BEGIN:VCALENDAR", ...lines, "END:VCALENDAR"].join(eol)}${eol}`;
+	const doc = parseRawCalendar(wrapped);
+	if (!doc) return null;
+	return rawChildren(doc.root, "VTIMEZONE")[0] ?? null;
+}
+
+/**
+ * The stored body of a DAV event after a Mailflare-side edit (spec 7.3, second case): the client's own lines are kept
+ * byte for byte, the properties the rows own (summary, description, location, start, end, repeat, exclusions, guests,
+ * status) are rewritten from the rows, SEQUENCE goes up by one and LAST-MODIFIED and DTSTAMP are the rows' update time.
+ * Every unmapped property, parameter, folded line, child component and the document's line endings survive verbatim.
+ * Override VEVENTs are rebuilt from the override rows, keeping the client's other lines for the same RECURRENCE-ID;
+ * overrides whose rows are gone are dropped; a zone the rows now use gets its VTIMEZONE. A first reminder set in
+ * Mailflare becomes the first alarm's trigger. Null when the stored text cannot be read, so the caller generates the body.
  */
 export function mergeCalendarBody(storedBody: string, resource: CalendarResource, userZone?: string | null): string | null {
 	try {
@@ -110,36 +258,110 @@ export function mergeCalendarBody(storedBody: string, resource: CalendarResource
 let warned = false;
 
 function mergeBody(storedBody: string, resource: CalendarResource, userZone?: string | null): string | null {
-	const calendar = readComponent(storedBody, "VCALENDAR");
-	if (!calendar) return null;
-	const events = calendar.children.filter((child) => child.name === "VEVENT");
+	const doc: RawIcsDocument | null = parseRawCalendar(storedBody);
+	if (!doc) return null;
+	const eol = doc.eol || "\r\n";
+	const events = rawChildren(doc.root, "VEVENT");
 	const zone = userZone ?? "UTC";
-	const recurrenceOf = (event: Component) => {
-		const property = firstProp(event, "RECURRENCE-ID");
+	const recurrenceOf = (event: RawIcsComponent): number | undefined => {
+		const property = firstRawProp(event, "RECURRENCE-ID");
 		return property ? parseIcsDate(property, zone)?.date.getTime() : undefined;
 	};
-	const storedMaster = events.find((event) => !firstProp(event, "RECURRENCE-ID")) ?? events[0];
-	const storedOverrides = new Map(events.filter((event) => event !== storedMaster).flatMap((event) => (recurrenceOf(event) === undefined ? [] : [[recurrenceOf(event)!, event] as const])));
-	const sequenceOf = (event: Component | undefined) => (Number.parseInt(firstProp(event ?? { name: "", props: [], children: [] }, "SEQUENCE")?.value ?? "", 10) || 0) + 1;
-
-	const eventLines = [
-		...mergeEvent(resource.master, resource, storedMaster, undefined, userZone, { sequence: sequenceOf(storedMaster), alarm: true, overridden: new Set(resource.overrides.flatMap((row) => (row.recurrenceId ? [row.recurrenceId.getTime()] : []))) }),
-		...resource.overrides.flatMap((row) => {
-			const at = row.recurrenceId ?? undefined;
-			const old = at && storedOverrides.get(at.getTime());
-			return mergeEvent(row, resource, old || undefined, at, userZone, { sequence: sequenceOf(old || undefined), alarm: false });
-		}),
-	];
-	const zones = new Map(calendar.children.filter((child) => child.name === "VTIMEZONE").map((child) => [firstProp(child, "TZID")?.value.trim() ?? "", child] as const));
-	const needed = new Set<string>();
-	for (const line of eventLines) {
-		const property = parseProperty(line);
-		const tzid = property?.params.TZID;
-		if (tzid && !zones.has(tzid) && validTimeZone(tzid)) needed.add(tzid);
+	const storedMaster = events.find((event) => !firstRawProp(event, "RECURRENCE-ID")) ?? events[0];
+	const storedOverrides = new Map<number, RawIcsComponent>();
+	for (const event of events) {
+		if (event === storedMaster) continue;
+		const at = recurrenceOf(event);
+		if (at !== undefined && !storedOverrides.has(at)) storedOverrides.set(at, event);
 	}
-	const lines = ["BEGIN:VCALENDAR", ...calendar.props.map((property) => property.raw)];
-	for (const child of zones.values()) lines.push(...serialize(child));
-	for (const tzid of needed) lines.push(...buildVtimezone(tzid, resource.master.startsAt.getUTCFullYear()));
-	lines.push(...eventLines, "END:VCALENDAR");
-	return joinIcsLines(lines);
+	const sequenceOf = (event: RawIcsComponent | undefined) => {
+		const value = event ? Number.parseInt(firstRawProp(event, "SEQUENCE")?.value ?? "", 10) : 0;
+		return (Number.isInteger(value) ? value : 0) + 1;
+	};
+	const overridden = new Set(resource.overrides.flatMap((row) => (row.recurrenceId ? [row.recurrenceId.getTime()] : [])));
+
+	const master = mergeEventComponent(storedMaster, resource.master, resource, undefined, userZone, { sequence: sequenceOf(storedMaster), alarm: true, overridden }, eol);
+	const newOverrides: RawIcsComponent[] = [];
+	for (const row of resource.overrides) {
+		const at = row.recurrenceId ?? undefined;
+		const old = at ? storedOverrides.get(at.getTime()) : undefined;
+		const merged = mergeEventComponent(old, row, resource, at, userZone, { sequence: sequenceOf(old), alarm: false }, eol);
+		if (old) old.items = merged.items;
+		else newOverrides.push(merged);
+	}
+
+	// Replace the master in place, drop stored overrides whose rows are gone and insert new override VEVENTs after the last one.
+	if (storedMaster) {
+		storedMaster.items = master.items;
+		storedMaster.begin = master.begin;
+		storedMaster.end = master.end;
+	} else {
+		let insertAt = -1;
+		for (let index = doc.root.items.length - 1; index >= 0; index--) {
+			const item = doc.root.items[index];
+			if (isRawComponent(item) && item.name === "VEVENT") {
+				insertAt = index + 1;
+				break;
+			}
+		}
+		doc.root.items.splice(insertAt < 0 ? doc.root.items.length : insertAt, 0, master);
+	}
+	for (const [at, component] of storedOverrides) {
+		const stillThere = resource.overrides.some((row) => row.recurrenceId && row.recurrenceId.getTime() === at);
+		if (stillThere) continue;
+		const index = doc.root.items.indexOf(component);
+		if (index >= 0) doc.root.items.splice(index, 1);
+	}
+	// Any stored override without a matching row (including duplicates) is dropped too.
+	for (const event of events) {
+		if (event === storedMaster) continue;
+		const at = recurrenceOf(event);
+		if (at === undefined) continue;
+		const stillThere = resource.overrides.some((row) => row.recurrenceId && row.recurrenceId.getTime() === at);
+		if (stillThere) continue;
+		const index = doc.root.items.indexOf(event);
+		if (index >= 0) doc.root.items.splice(index, 1);
+	}
+	if (newOverrides.length) {
+		let insertAt = doc.root.items.length;
+		for (let index = doc.root.items.length - 1; index >= 0; index--) {
+			const item = doc.root.items[index];
+			if (isRawComponent(item) && item.name === "VEVENT") {
+				insertAt = index + 1;
+				break;
+			}
+		}
+		doc.root.items.splice(insertAt, 0, ...newOverrides);
+	}
+
+	// Zones the merged events now use get a VTIMEZONE when missing; existing zones keep their raw bytes.
+	const zones = new Map(rawChildren(doc.root, "VTIMEZONE").map((child) => [firstRawProp(child, "TZID")?.value.trim() ?? "", child]));
+	const needed = new Set<string>();
+	for (const item of doc.root.items) {
+		if (!isRawComponent(item) || item.name !== "VEVENT") continue;
+		for (const child of item.items) {
+			if (!isRawProp(child)) continue;
+			const tzid = child.params.TZID;
+			if (tzid && !zones.has(tzid) && validTimeZone(tzid)) needed.add(tzid);
+		}
+	}
+	for (const tzid of needed) {
+		const component = componentFromVtimezone(tzid, resource.master.startsAt.getUTCFullYear(), eol);
+		if (!component) continue;
+		let insertAt = -1;
+		for (let index = doc.root.items.length - 1; index >= 0; index--) {
+			const item = doc.root.items[index];
+			if (isRawComponent(item) && item.name === "VTIMEZONE") {
+				insertAt = index + 1;
+				break;
+			}
+		}
+		if (insertAt < 0) {
+			const firstEvent = doc.root.items.findIndex((item) => isRawComponent(item) && item.name === "VEVENT");
+			insertAt = firstEvent < 0 ? doc.root.items.length : firstEvent;
+		}
+		doc.root.items.splice(insertAt, 0, component);
+		zones.set(tzid, component);
+	}
+	return serializeRawCalendar(doc);
 }

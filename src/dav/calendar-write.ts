@@ -8,6 +8,8 @@ import { isUniqueConstraintError } from "@mailflare/plugin-sdk/host/lib/database
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { rowsHash } from "./calendar-merge";
 import { parseCalendarObject, type EventFields } from "./calendar-parse";
+import { buildParticipantsJson, calendarEventsWriteTable, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { withCalendarSchemaColumns } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { calendarBytes, findCalendarByName, findUidConflict } from "./calendar-store";
 import type { EventRow } from "./calendar-render";
 import { calendarCollectionId, etagFromSeq, etagSeqs } from "@mailflare/plugin-sdk/host/lib/dav/changes";
@@ -71,11 +73,21 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 	const oldSize = existing?.size ?? 0;
 	if (size > oldSize && (await calendarBytes(env, userId)) - oldSize + size > MAX_CALENDAR_BYTES) return insufficientStorage("The calendar");
 
+	const ready = await calendarSchemaReady(env);
 	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
 	const id = existing?.id ?? newId("evt");
 	const old = existing?.master;
 	const status = parsed.master.responseStatus ?? (old?.inviteMessageId ? old.responseStatus : null);
-	const masterColumns = {
+	const organizer = parsed.master.organizer ?? old?.organizer ?? null;
+	const masterNew = {
+		uid: parsed.uid,
+		organizer,
+		privacy: parsed.master.privacy ?? old?.privacy ?? null,
+		eventStatus: parsed.master.eventStatus ?? old?.eventStatus ?? null,
+		participants: buildParticipantsJson({ organizer, attendees: parsed.master.attendees, attendeeResponses: parsed.master.attendeeResponses, existing: old?.participants ?? null }),
+		freeBusyStatus: parsed.master.freeBusyStatus ?? old?.freeBusyStatus ?? null,
+	};
+	const masterColumns = withCalendarSchemaColumns({
 		...columns(parsed.master, now),
 		repeat: parsed.master.repeat,
 		repeatDays: parsed.master.repeatDays,
@@ -87,9 +99,10 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 		inviteSender: parsed.master.inviteSender ?? old?.inviteSender ?? null,
 		recurrenceId: null,
 		davObjectId: id,
-	};
+		...masterNew,
+	}, ready);
 	const color = old?.color ?? normalizeCalendarColor(undefined);
-	const overrideRows = parsed.overrides.map((fields) => ({
+	const overrideRows = parsed.overrides.map((fields) => withCalendarSchemaColumns({
 		...columns(fields, now),
 		id: newId("evt"),
 		userId,
@@ -104,18 +117,26 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 		recurrenceId: fields.recurrenceId,
 		davObjectId: id,
 		createdAt: now,
-	}));
+		uid: null,
+		organizer: fields.organizer ?? organizer,
+		privacy: fields.privacy ?? parsed.master.privacy ?? null,
+		eventStatus: fields.eventStatus ?? null,
+		participants: buildParticipantsJson({ organizer: fields.organizer ?? organizer, attendees: fields.attendees, attendeeResponses: fields.attendeeResponses }),
+		freeBusyStatus: fields.freeBusyStatus ?? null,
+	}, ready));
 	// The rows as they will be read back, for the hash the stored body is valid against.
 	const masterRow = { ...(old ?? { reminderMinutes: null, color }), ...masterColumns, id, userId } as EventRow;
 	if (!isConsistentRepeat(masterRow)) return precondition(403, "valid-calendar-object-resource", "C");
 	const hash = await rowsHash(masterRow, overrideRows.map((row) => ({ ...row, reminderMinutes: null }) as unknown as EventRow));
 
 	const db = getDb(env);
+	// Shared unique-uid re-check inside the write path: the unique index catches a race, and the loser answers no-uid-conflict.
 	const objectValues = { uid: parsed.uid, name, body, rowsHash: hash, size, updatedAt: now };
 	const statements: unknown[] = existing ? staleGuard(db, calendarEvents, cid, id, userId, { seq: seq ?? null, updatedAt: existing.master.updatedAt }) : [];
 	if (old?.davObjectId === id) statements.push(db.delete(calendarEvents).where(and(eq(calendarEvents.userId, userId), eq(calendarEvents.davObjectId, id), ne(calendarEvents.id, id))));
-	statements.push(existing ? db.update(calendarEvents).set(masterColumns).where(and(eq(calendarEvents.id, id), eq(calendarEvents.userId, userId))) : db.insert(calendarEvents).values({ ...masterColumns, id, userId, color, createdAt: now }));
-	for (let i = 0; i < overrideRows.length; i += ROWS_PER_INSERT) statements.push(db.insert(calendarEvents).values(overrideRows.slice(i, i + ROWS_PER_INSERT)));
+	const writeTable = calendarEventsWriteTable(ready);
+	statements.push(existing ? db.update(calendarEvents).set(masterColumns).where(and(eq(calendarEvents.id, id), eq(calendarEvents.userId, userId))) : db.insert(writeTable).values({ ...masterColumns, id, userId, color, createdAt: now } as typeof calendarEvents.$inferInsert));
+	for (let i = 0; i < overrideRows.length; i += ROWS_PER_INSERT) statements.push(db.insert(writeTable).values(overrideRows.slice(i, i + ROWS_PER_INSERT) as (typeof calendarEvents.$inferInsert)[]));
 	// A native event written for the first time has no stored resource yet.
 	const hasObject = (await db.select({ id: davCalendarObjects.id }).from(davCalendarObjects).where(eq(davCalendarObjects.id, id)).limit(1)).length > 0;
 	statements.push(hasObject ? db.update(davCalendarObjects).set(objectValues).where(eq(davCalendarObjects.id, id)) : db.insert(davCalendarObjects).values({ ...objectValues, id, userId, collectionId: cid, createdAt: now }));
@@ -124,8 +145,12 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 	try {
 		results = (await db.batch(statements as never)) as unknown[];
 	} catch (error) {
-		// Two writes raced for the same name or UID; the loser is refused like a failed precondition.
-		if (isUniqueConstraintError(error)) return text(412, "Precondition failed");
+		// Two writes raced for the same name or UID; a UID conflict answers 403 no-uid-conflict referencing the winner.
+		if (isUniqueConstraintError(error)) {
+			const raced = await findUidConflict(env, userId, parsed.uid, atName?.id ?? null);
+			if (raced) return conflict(collectionPath("calendars", userId) + raced.name);
+			return text(412, "Precondition failed");
+		}
 		throw error;
 	}
 	const [last] = results[results.length - 1] as { seq: number | null }[];

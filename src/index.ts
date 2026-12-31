@@ -28,12 +28,14 @@ export default definePlugin({
 		services: {
 			"calendar.v1": {
 				busyChecker: async (env, hostIds, from, to) => (await import("./system/lib/calendar/booking-service")).hostBusyChecker(env as CloudflareEnv, hostIds, from, to),
-				bookEvents: async (env, event, guest, startsAt, endsAt) => (await import("./system/lib/calendar/booking-service")).createBookedCalendarEvents(env as CloudflareEnv, event, guest.name, guest.email, startsAt, endsAt, guest.otherEmails ?? [], guest.notes ?? ""),
+				// The published booking plugin 1.1.0 expects a boolean but stays compatible with the uid string returned at runtime.
+				bookEvents: async (env, event, guest, startsAt, endsAt) => (await (await import("./system/lib/calendar/booking-service")).createBookedCalendarEventsWithUid(env as CloudflareEnv, event, guest.name, guest.email, startsAt, endsAt, guest.otherEmails ?? [], guest.notes ?? "")) as unknown as boolean,
 				cancelBookedEvents: async (env, event, guest, startsAt, endsAt) => (await import("./system/lib/calendar/booking-service")).cancelBookedCalendarEvents(env as CloudflareEnv, event, guest.name, startsAt, endsAt),
 			} satisfies CalendarServiceV1,
 		},
 		"app.jobs": [
 			{ id: "calendar-reminders", name: "Calendar reminders", schedule: "frequent", run: async ({ env, now }) => (await import("./system/lib/calendar/reminders")).runCalendarReminders(env as CloudflareEnv, now) },
+			{ id: "calendar-uid-backfill", name: "Calendar UID backfill", schedule: "spaced", run: async ({ env, now }) => (await import("./system/lib/calendar/uid")).backfillCalendarUids(env as CloudflareEnv, { now }) },
 		],
 		"account.events": [
 			{ id: "calendar-transfer", event: "user.transferred", handler: async ({ env, userId, toUserId }) => (await import("@mailflare/plugin-sdk/host/lib/accounts/app-cleanup")).transferCalendarData(env as CloudflareEnv, userId, toUserId!) },

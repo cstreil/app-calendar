@@ -26,7 +26,9 @@
 			"calendar_events",
 			"calendar_invite_tombstones",
 			"calendar_occurrence_responses",
-			"dav_calendar_objects"
+			"dav_calendar_objects",
+			"calendar_event_notifications",
+			"calendar_itip_outbox"
 		],
 		"app": {
 			"href": "/calendar",

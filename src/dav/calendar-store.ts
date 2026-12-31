@@ -8,8 +8,9 @@ import type { ListedRow } from "@mailflare/plugin-sdk/host/lib/dav/common";
 import { LIST_PAGE, MAX_LISTED } from "@mailflare/plugin-sdk/host/lib/dav/common";
 export { LIST_PAGE, MAX_LISTED };
 import { inviteEventId } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
+import { calendarEventColumns, calendarEventUid, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { rowsHash } from "./calendar-merge";
-import { nativeResourceName, nativeUid, type CalendarResource, type EventRow } from "./calendar-render";
+import { nativeResourceName, type CalendarResource, type EventRow } from "./calendar-render";
 
 type Env = Pick<CloudflareEnv, "DB">;
 
@@ -26,15 +27,15 @@ const OVERRIDE_CHUNK = 90;
 const visible = or(isNull(calendarEvents.responseStatus), notInArray(calendarEvents.responseStatus, [...OFF_CALENDAR_RESPONSES]));
 const isMaster = or(isNull(calendarEvents.davObjectId), eq(calendarEvents.davObjectId, calendarEvents.id));
 
-const joined = (env: Env) =>
+const joined = (env: Env, ready: boolean) =>
 	getDb(env)
-		.select({ event: calendarEvents, name: davCalendarObjects.name, uid: davCalendarObjects.uid, size: davCalendarObjects.size })
+		.select({ event: calendarEventColumns(ready), name: davCalendarObjects.name, uid: davCalendarObjects.uid, size: davCalendarObjects.size })
 		.from(calendarEvents)
 		.leftJoin(davCalendarObjects, eq(davCalendarObjects.id, calendarEvents.id));
 
 type Joined = { event: EventRow; name: string | null; uid: string | null; size: number | null };
 
-const toResource = ({ event, name, uid, size }: Joined): CalendarResource => ({ id: event.id, name: name ?? nativeResourceName(event.id), uid: uid ?? nativeUid(event.id), master: event, overrides: [], size: size ?? undefined });
+const toResource = ({ event, name, uid, size }: Joined): CalendarResource => ({ id: event.id, name: name ?? nativeResourceName(event.id), uid: calendarEventUid(event, uid), master: event, overrides: [], size: size ?? undefined });
 
 /** A response is cut into groups whose stored bodies add up to at most this many bytes (always at least one resource), so bodies never sit in memory together. */
 const CHUNK_BYTES = 8 * 1024 * 1024;
@@ -71,14 +72,15 @@ export const isDavMaster = (resource: CalendarResource) => resource.master.davOb
 export async function withOverrides(env: Env, userId: string, resources: CalendarResource[]): Promise<CalendarResource[]> {
 	const ids = resources.filter(isDavMaster).map((resource) => resource.id);
 	if (!ids.length) return resources;
+	const ready = await calendarSchemaReady(env);
 	const byId = new Map(resources.map((resource) => [resource.id, resource]));
 	for (let i = 0; i < ids.length; i += OVERRIDE_CHUNK) {
 		const rows = await getDb(env)
-			.select()
+			.select(calendarEventColumns(ready))
 			.from(calendarEvents)
 			.where(and(eq(calendarEvents.userId, userId), isNotNull(calendarEvents.davObjectId), ne(calendarEvents.davObjectId, calendarEvents.id), inArray(calendarEvents.davObjectId, ids.slice(i, i + OVERRIDE_CHUNK))))
 			.orderBy(asc(calendarEvents.startsAt));
-		for (const row of rows) byId.get(row.davObjectId as string)?.overrides.push(row);
+		for (const row of rows as unknown as EventRow[]) byId.get(row.davObjectId as string)?.overrides.push(row);
 	}
 	return resources;
 }
@@ -112,10 +114,11 @@ export function releaseStored(resources: CalendarResource[]): void {
 export async function loadCalendarByNames(env: Env, userId: string, names: string[], bodies = true): Promise<CalendarResource[]> {
 	if (!names.length) return [];
 	const wanted = new Set(names);
-	const rows = await joined(env)
+	const ready = await calendarSchemaReady(env);
+	const rows = await joined(env, ready)
 		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, or(inArray(calendarEvents.id, names.map((name) => name.replace(/\.ics$/, ""))), inArray(davCalendarObjects.name, names))))
 		.orderBy(asc(calendarEvents.id));
-	const resources = await withOverrides(env, userId, rows.map(toResource).filter((resource) => wanted.has(resource.name)));
+	const resources = await withOverrides(env, userId, rows.map((row) => toResource(row as unknown as Joined)).filter((resource) => wanted.has(resource.name)));
 	return bodies ? withStored(env, userId, resources) : resources;
 }
 
@@ -124,28 +127,31 @@ export async function loadCalendarByNames(env: Env, userId: string, names: strin
  * resource replaces it, and DELETE removes it. Without the stored body and overrides: a write replaces both.
  */
 export async function findCalendarByName(env: Env, userId: string, name: string): Promise<CalendarResource | undefined> {
-	const rows = await joined(env).where(and(eq(calendarEvents.userId, userId), isMaster, or(eq(davCalendarObjects.name, name), eq(calendarEvents.id, name.replace(/\.ics$/, "")))));
-	return rows.map(toResource).find((resource) => resource.name === name);
+	const ready = await calendarSchemaReady(env);
+	const rows = await joined(env, ready).where(and(eq(calendarEvents.userId, userId), isMaster, or(eq(davCalendarObjects.name, name), eq(calendarEvents.id, name.replace(/\.ics$/, "")))));
+	return rows.map((row) => toResource(row as unknown as Joined)).find((resource) => resource.name === name);
 }
 
 /** Another resource of this user that already has this UID (a stored UID, an invitation row's UID or `<id>@mailflare` of a native event), hidden ones included. */
 export async function findUidConflict(env: Env, userId: string, uid: string, exceptId: string | null): Promise<CalendarResource | undefined> {
+	const ready = await calendarSchemaReady(env);
 	const invitedId = await inviteEventId(userId, uid);
-	const rows = await joined(env).where(and(
+	const rows = await joined(env, ready).where(and(
 		eq(calendarEvents.userId, userId), isMaster,
-		or(matchesUid(uid), eq(calendarEvents.id, invitedId)),
+		or(matchesUid(uid, ready), eq(calendarEvents.id, invitedId)),
 		exceptId === null ? undefined : ne(calendarEvents.id, exceptId),
 	));
-	return rows.map(toResource).find((resource) => resource.uid === uid || resource.id === invitedId);
+	return rows.map((row) => toResource(row as unknown as Joined)).find((resource) => resource.uid === uid || resource.id === invitedId);
 }
 
 /** Visible resources in id order after `after`, one more than `limit` so the caller can tell it was cut. Without overrides: `withOverrides` adds them to the rows that need them. */
 export async function listCalendar(env: Env, userId: string, limit: number, where?: ReturnType<typeof and>, after?: string): Promise<CalendarResource[]> {
-	const rows = await joined(env)
+	const ready = await calendarSchemaReady(env);
+	const rows = await joined(env, ready)
 		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, where, after === undefined ? undefined : gt(calendarEvents.id, after)))
 		.orderBy(asc(calendarEvents.id))
 		.limit(limit + 1);
-	return rows.map(toResource);
+	return rows.map((row) => toResource(row as unknown as Joined));
 }
 
 /**
@@ -165,9 +171,13 @@ export function endedBefore(resource: CalendarResource, start: Date): boolean {
 /** Rows that could have an occurrence inside the range: selected like `availableBookingSlots`, so repeating events always qualify. */
 export const overlapsRange = (start: Date, end: Date) => and(lt(calendarEvents.startsAt, end), or(gt(calendarEvents.endsAt, start), ne(calendarEvents.repeat, "none")));
 
-/** The resource with a given iCalendar UID: a stored UID, or `<id>@mailflare` for a native event. */
-export const matchesUid = (uid: string) =>
-	or(eq(davCalendarObjects.uid, uid), eq(calendarEvents.id, uid.endsWith("@mailflare") ? uid.slice(0, -"@mailflare".length) : "\u0000"));
+/** The resource with a given iCalendar UID: stored uid, stored object uid, or legacy `<id>@mailflare` for a native event. */
+export const matchesUid = (uid: string, ready = false) =>
+	or(
+		eq(davCalendarObjects.uid, uid),
+		ready ? eq(calendarEvents.uid, uid) : undefined,
+		eq(calendarEvents.id, uid.endsWith("@mailflare") ? uid.slice(0, -"@mailflare".length) : "\u0000"),
+	);
 
 /** Whether a resource has an occurrence overlapping [start, end). `exhausted` when the expansion budget ended before an answer. */
 export function occursInRange(resource: CalendarResource, start: Date, end: Date): { match: boolean; exhausted: boolean } {

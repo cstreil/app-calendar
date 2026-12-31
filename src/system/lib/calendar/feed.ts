@@ -8,6 +8,8 @@ export type FeedOccurrenceOverride = { occurrenceMs: number; startsAt: Date; end
 
 export type FeedEvent = {
 	id: string;
+	/** Stored iCalendar UID; absent falls back to `<id>@mailflare`. */
+	uid?: string | null;
 	title: string;
 	description: string;
 	location: string;
@@ -111,7 +113,8 @@ export function buildVevent(event: FeedEvent, options: { stamp: string; recurren
 	const zone = eventZone(event, options.recurrenceId, options.fallbackZone);
 	const rule = recurrenceRule(event, zone);
 	const allDay = !!event.allDay;
-	const lines = ["BEGIN:VEVENT", `UID:${options.uid ?? `${event.id}@mailflare`}`, `DTSTAMP:${options.stamp}`];
+	const uid = options.uid ?? event.uid ?? `${event.id}@mailflare`;
+	const lines = ["BEGIN:VEVENT", `UID:${uid}`, `DTSTAMP:${options.stamp}`];
 	if (options.recurrenceId) lines.push(dateProperty("RECURRENCE-ID", options.recurrenceId, zone, allDay));
 	lines.push(dateProperty("DTSTART", event.startsAt, zone, allDay), dateProperty("DTEND", event.endsAt, zone, allDay), `SUMMARY:${escapeIcsText(event.title)}`);
 	if (event.description) lines.push(`DESCRIPTION:${escapeIcsText(event.description)}`);
@@ -138,9 +141,10 @@ export function buildCalendarFeed(events: FeedEvent[], options: { name: string; 
 		// PUBLISH stays VALARM-free and attendee-free: overrides carry only the replacement time.
 		const excluded = new Set(parseExcludedOccurrences(event.excludedOccurrences));
 		const zone = eventZone(event);
+		const uid = event.uid ?? `${event.id}@mailflare`;
 		for (const override of overrides?.get(event.id) ?? []) {
 			if (excluded.has(override.occurrenceMs)) continue;
-			lines.push("BEGIN:VEVENT", `UID:${event.id}@mailflare`, `DTSTAMP:${stamp}`,
+			lines.push("BEGIN:VEVENT", `UID:${uid}`, `DTSTAMP:${stamp}`,
 				// The same TZID form as the master's DTSTART, so the RECURRENCE-ID pairs with its rule occurrence.
 				dateProperty("RECURRENCE-ID", new Date(override.occurrenceMs), zone, !!event.allDay),
 				dateProperty("DTSTART", override.startsAt, zone, !!event.allDay), dateProperty("DTEND", override.endsAt, zone, !!event.allDay),

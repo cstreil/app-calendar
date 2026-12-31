@@ -30,6 +30,10 @@ export type EventFields = {
 	/** From the body; null when the body says nothing (the writer then keeps what an invitation set). */
 	responseStatus: "cancelled" | "tentative" | "accepted" | "declined" | "needs-action" | null;
 	inviteSender: string | null;
+	organizer: string | null;
+	privacy: string | null;
+	eventStatus: string | null;
+	freeBusyStatus: string | null;
 };
 export type MasterFields = EventFields & { repeat: "none" | "daily" | "weekly" | "monthly" | "weekdays" | "custom"; repeatDays: string; repeatAnchorDay: number | null; repeatUntil: Date | null; rrule: string | null; excludedOccurrences: number[] };
 export type OverrideFields = EventFields & { recurrenceId: Date };
@@ -77,7 +81,10 @@ function mapEvent(event: Component, userZone: string, addresses: Set<string>): E
 	}
 	const external = organizer && isDavAddress(organizer) && !addresses.has(organizer);
 	const status = (firstProp(event, "STATUS")?.value ?? "").trim().toUpperCase();
+	const classValue = (firstProp(event, "CLASS")?.value ?? "").trim().toUpperCase();
+	const transp = (firstProp(event, "TRANSP")?.value ?? "").trim().toUpperCase();
 	const responseStatus = status === "CANCELLED" ? "cancelled" : external && own ? own : status === "TENTATIVE" ? "tentative" : null;
+	const organizerRaw = (firstProp(event, "ORGANIZER")?.value ?? "").trim().replace(/^mailto:/i, "");
 	return {
 		title: clip(text(event, "SUMMARY"), MAX_TITLE) || "(no title)",
 		description: clip(text(event, "DESCRIPTION"), MAX_DESCRIPTION),
@@ -91,6 +98,10 @@ function mapEvent(event: Component, userZone: string, addresses: Set<string>): E
 		timeZone: start.timeZone ?? (start.fallback ? start.zone : null),
 		responseStatus,
 		inviteSender: external ? organizer : null,
+		organizer: organizerRaw && isDavAddress(organizerRaw) ? organizerRaw : null,
+		privacy: classValue === "PUBLIC" ? "public" : classValue === "PRIVATE" ? "private" : classValue === "CONFIDENTIAL" ? "secret" : classValue ? "private" : null,
+		eventStatus: status === "CANCELLED" ? "cancelled" : status === "TENTATIVE" ? "tentative" : status === "CONFIRMED" ? "confirmed" : null,
+		freeBusyStatus: transp === "TRANSPARENT" ? "free" : transp === "OPAQUE" ? "busy" : null,
 	};
 }
 

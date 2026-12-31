@@ -7,6 +7,7 @@ import { children, invalidFilter, MAX_REPORT_RESULTS, respond, tooMany, unsuppor
 import type { DavAreaAdapter } from "@mailflare/plugin-sdk/host/lib/dav/area";
 import type { DavElement } from "@mailflare/plugin-sdk/host/lib/dav/xml";
 import { escapeXml, type DavResponse } from "@mailflare/plugin-sdk/host/lib/dav/xml-writer";
+import { calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { deleteCalendarResource, putCalendarResource } from "./calendar-write";
 import { calendarTimezoneObject, renderCalendarObject, resourceUpdatedAt, type CalendarResource } from "./calendar-render";
 import { CALENDAR_CHUNK, countCalendar, endedBefore, hiddenCalendarNames, isDavMaster, listCalendar, liveCalendarNames, loadCalendarByNames, matchesUid, MAX_LISTED, MAX_QUERY_CANDIDATES, occursInRange, overlapsRange, pageCalendar, planCalendarChunks, releaseStored, withOverrides, withStored } from "./calendar-store";
@@ -96,7 +97,8 @@ async function calendarQuery(ctx: DavContext, root: DavElement, wanted: DavEleme
 	const href = collectionPath(area, ctx.userId);
 	if (query.comp === "other") return streamMultistatus(respond(area, ctx, [], wanted), { href });
 	const range = query.range ? { start: new Date(query.range.start), end: new Date(query.range.end) } : null;
-	const where = and(range ? overlapsRange(range.start, range.end) : undefined, query.uid ? matchesUid(query.uid) : undefined);
+	const ready = query.uid ? await calendarSchemaReady(ctx.env) : false;
+	const where = and(range ? overlapsRange(range.start, range.end) : undefined, query.uid ? matchesUid(query.uid, ready) : undefined);
 	// Candidates in id order, a page at a time. A series that ended before the range cannot match and is skipped
 	// without counting; scanning stops at MAX_LISTED rows, like the cap on the candidates themselves.
 	const rows: CalendarResource[] = [];

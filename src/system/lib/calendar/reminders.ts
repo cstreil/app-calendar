@@ -6,6 +6,7 @@ import { sendPushContent } from "@mailflare/plugin-sdk/host/lib/push/server";
 import { normalizeTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { chunkIds } from "./chunks";
 import { MAX_REMINDER_MINUTES, REMINDER_GRACE_MS, dueReminderOccurrences, formatReminderBody } from "@mailflare/plugin-sdk/host/lib/calendar/reminder-utils";
+import { calendarEventColumns, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 
 /** Events read per query; the run pages through all of them by id. */
 const REMINDER_BATCH = 500;
@@ -22,9 +23,10 @@ const MAX_OCCURRENCES_PER_EVENT = 3;
 export async function runCalendarReminders(env: CloudflareEnv, now: Date): Promise<void> {
 	try {
 		const db = getDb(env);
+		const ready = await calendarSchemaReady(env);
 		const horizon = new Date(now.getTime() + MAX_REMINDER_MINUTES * 60_000);
 		const page = (after: string) => db
-			.select({ event: calendarEvents })
+			.select({ event: calendarEventColumns(ready) })
 			.from(calendarEvents)
 			// Accounts with Calendar hidden get no reminders: they cannot open the event anyway.
 			.innerJoin(users, and(eq(users.id, calendarEvents.userId), eq(users.calendarEnabled, true)))
@@ -51,7 +53,8 @@ export async function runCalendarReminders(env: CloudflareEnv, now: Date): Promi
 					overridesById.set(row.eventId, list);
 				}
 			}
-			for (const { event } of rows) {
+			for (const row of rows) {
+				const event = row.event as unknown as typeof calendarEvents.$inferSelect;
 				const due = dueReminderOccurrences(event, now, event.lastRemindedStart?.getTime() ?? 0, MAX_OCCURRENCES_PER_EVENT, overridesById.get(event.id));
 				if (!due.length) continue;
 
