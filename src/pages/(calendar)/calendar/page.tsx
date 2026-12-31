@@ -17,7 +17,7 @@ import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/
 import { REMINDER_MINUTE_OPTIONS } from "@mailflare/plugin-sdk/host/lib/calendar/reminder-utils";
 import { DEFAULT_REPEAT_DAYS, parseCalendarRepeatDays } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
 import { sameZonedDay } from "../../../system/lib/calendar/repeat-fields";
-import { readStoredAttendees } from "../../../system/lib/calendar/stored-attendees";
+import { displayStoredAttendee, displayStoredAttendees, readStoredAttendees, storedAttendeesForSave } from "../../../system/lib/calendar/stored-attendees";
 import { DEFAULT_FOLDER_COLOR, FOLDER_COLOR_OPTIONS } from "@mailflare/plugin-sdk/host/lib/folders/colors";
 import type { TranslationKey } from "@mailflare/plugin-sdk/host/lib/i18n/types";
 import type { CalendarRepeat } from "@mailflare/plugin-sdk/host/lib/calendar/types";
@@ -122,7 +122,7 @@ export default function CalendarPage() {
   const guestReplies = (() => {
     try {
       const responses = JSON.parse(editing?.attendeeResponses || "{}") as Record<string, string>;
-      return Object.entries(responses).map(([email, status]) => `${email} ${t(`calendar.guestResponse.${status}` as Parameters<typeof t>[0])}`).join(", ");
+      return Object.entries(responses).map(([email, status]) => `${displayStoredAttendee(email)} ${t(`calendar.guestResponse.${status}` as Parameters<typeof t>[0])}`).join(", ");
     } catch { return ""; }
   })();
   const occurrenceReplies = (() => {
@@ -135,7 +135,7 @@ export default function CalendarPage() {
     if (!relevant.length) return "";
     return relevant.map((item) => {
       const day = formatUserDate(new Date(item.occurrenceMs), { month: "short", day: "numeric" });
-      return `${day}: ${item.guest} ${t(`calendar.guestResponse.${item.status}` as Parameters<typeof t>[0])}`;
+      return `${day}: ${displayStoredAttendee(item.guest)} ${t(`calendar.guestResponse.${item.status}` as Parameters<typeof t>[0])}`;
     }).join(", ");
   })();
   const [pendingAction, setPendingAction] = useState<"save" | string | null>(null);
@@ -373,7 +373,7 @@ export default function CalendarPage() {
         method: editing ? "PATCH" : "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          title, startsAt: savedStart.toISOString(), endsAt: savedEnd.toISOString(), color, allDay, repeat, repeatDays, repeatAnchorDay, repeatUntil: repeatUntil === undefined ? undefined : repeatUntil?.toISOString() ?? null, repeatInterval: interval, repeatWeekday: weekday, repeatWeek: week, reminderMinutes, effectiveFrom: effectiveFrom?.toISOString(), moveOccurrenceToPast: movingToPast, attendees: guests.split(","),
+          title, startsAt: savedStart.toISOString(), endsAt: savedEnd.toISOString(), color, allDay, repeat, repeatDays, repeatAnchorDay, repeatUntil: repeatUntil === undefined ? undefined : repeatUntil?.toISOString() ?? null, repeatInterval: interval, repeatWeekday: weekday, repeatWeek: week, reminderMinutes, effectiveFrom: effectiveFrom?.toISOString(), moveOccurrenceToPast: movingToPast, attendees: storedAttendeesForSave(guests, editing?.attendees),
           timeZone: getUserTimeZone(),
           description,
           location,
@@ -468,7 +468,7 @@ export default function CalendarPage() {
     setEndsAt(formatLocalDateTime(new Date(event.endsAt)));
     setAllDay(event.allDay === true);
     setDurationOptionsOpen(false);
-    setGuests(readStoredAttendees(event.attendees).join(", "));
+    setGuests(displayStoredAttendees(event.attendees).join(", "));
     setClosingEventEditor(false);
     setAdding(true);
   }

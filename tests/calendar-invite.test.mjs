@@ -10,7 +10,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 const dir = mkdtempSync(join(tmpdir(), "mailflare-calendar-invite-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
 await build({
-	entryPoints: { d: join(root, "extensions/plugin-app-calendar/src/system/lib/calendar/invite-delivery.ts"), i: join(root, "src/lib/calendar/invite.ts"), r: join(root, "src/lib/calendar/invite-rules.ts"), u: join(root, "src/lib/calendar/utils.ts"), t: join(root, "src/lib/calendar/tool-occurrences.ts"), s: join(root, "extensions/plugin-app-calendar/src/system/lib/calendar/split-announcement.ts") },
+	entryPoints: { d: join(root, "extensions/plugin-app-calendar/src/system/lib/calendar/invite-delivery.ts"), i: join(root, "src/lib/calendar/invite.ts"), r: join(root, "src/lib/calendar/invite-rules.ts"), u: join(root, "src/lib/calendar/utils.ts"), t: join(root, "src/lib/calendar/tool-occurrences.ts"), s: join(root, "extensions/plugin-app-calendar/src/system/lib/calendar/split-announcement.ts"), a: join(root, "extensions/plugin-app-calendar/src/system/lib/calendar/stored-attendees.ts") },
 	outdir: dir, outExtension: { ".js": ".mjs" }, bundle: true, platform: "node", format: "esm", logLevel: "silent",
 	alias: { "@": join(root, "src") },
 });
@@ -20,6 +20,7 @@ const { planInboundInvite, planInviteAnswer, inviteSenderMatches, addExcludedOcc
 const { createCalendarInvitation } = await import(pathToFileURL(join(dir, "u.mjs")).href);
 const { sendToAttendees } = await import(pathToFileURL(join(dir, "d.mjs")).href);
 const { buildSplitAnnouncement } = await import(pathToFileURL(join(dir, "s.mjs")).href);
+const { displayStoredAttendees, storedAttendeesForSave } = await import(pathToFileURL(join(dir, "a.mjs")).href);
 
 const ics = (...lines) => lines.join("\r\n");
 const event = (...lines) => ics("BEGIN:VCALENDAR", "VERSION:2.0", "METHOD:REQUEST", "BEGIN:VEVENT", "UID:x", ...lines, "END:VEVENT", "END:VCALENDAR");
@@ -44,7 +45,17 @@ test("converts a TZID start to UTC across daylight saving", () => {
 	assert.equal(invite.startsAt.toISOString(), "2026-11-02T17:00:00.000Z");
 	assert.equal(invite.endsAt.toISOString(), "2026-11-02T17:30:00.000Z");
 	assert.equal(invite.organizer, "organizer@example.com");
+	assert.equal(invite.organizerName, "Organizer");
 	assert.equal(invite.timeZone, "America/Los_Angeles");
+});
+
+test("iCloud organizer addresses are displayed as iCloud and stay hidden when saving guests", () => {
+	const token = `2_${"b".repeat(77)}@imip.me.com`;
+	const attendees = JSON.stringify([token, "guest@example.com"]);
+	assert.deepEqual(displayStoredAttendees(attendees), ["iCloud", "guest@example.com"]);
+	assert.deepEqual(storedAttendeesForSave("iCloud, guest@example.com", attendees), [token, "guest@example.com"]);
+	const named = parseInvite(event("DTSTART:20261110T100000Z", "ORGANIZER;CN=Apple Calendar:mailto:2_abc@imip.me.com", "SUMMARY:x"));
+	assert.equal(named.organizerName, "Apple Calendar");
 });
 
 test("reads an Outlook invitation with a Windows zone name and a VTIMEZONE block", () => {
