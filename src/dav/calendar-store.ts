@@ -7,6 +7,7 @@ import { etagFromSeq, newestSeqOf } from "@mailflare/plugin-sdk/host/lib/dav/cha
 import type { ListedRow } from "@mailflare/plugin-sdk/host/lib/dav/common";
 import { LIST_PAGE, MAX_LISTED } from "@mailflare/plugin-sdk/host/lib/dav/common";
 export { LIST_PAGE, MAX_LISTED };
+import { inviteEventId } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
 import { rowsHash } from "./calendar-merge";
 import { nativeResourceName, nativeUid, type CalendarResource, type EventRow } from "./calendar-render";
 
@@ -127,10 +128,15 @@ export async function findCalendarByName(env: Env, userId: string, name: string)
 	return rows.map(toResource).find((resource) => resource.name === name);
 }
 
-/** Another resource of this user that already has this UID (a stored UID, or `<id>@mailflare` of a native event), hidden ones included. */
+/** Another resource of this user that already has this UID (a stored UID, an invitation row's UID or `<id>@mailflare` of a native event), hidden ones included. */
 export async function findUidConflict(env: Env, userId: string, uid: string, exceptId: string | null): Promise<CalendarResource | undefined> {
-	const rows = await joined(env).where(and(eq(calendarEvents.userId, userId), isMaster, matchesUid(uid), exceptId === null ? undefined : ne(calendarEvents.id, exceptId)));
-	return rows.map(toResource).find((resource) => resource.uid === uid);
+	const invitedId = await inviteEventId(userId, uid);
+	const rows = await joined(env).where(and(
+		eq(calendarEvents.userId, userId), isMaster,
+		or(matchesUid(uid), eq(calendarEvents.id, invitedId)),
+		exceptId === null ? undefined : ne(calendarEvents.id, exceptId),
+	));
+	return rows.map(toResource).find((resource) => resource.uid === uid || resource.id === invitedId);
 }
 
 /** Visible resources in id order after `after`, one more than `limit` so the caller can tell it was cut. Without overrides: `withOverrides` adds them to the rows that need them. */

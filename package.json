@@ -57,7 +57,7 @@
 		},
 		"sdk": "^1.4.0",
 		"isolated": true,
-		"repository": "coworkinc/plugin-app-calendar"
+		"repository": "cstreil/app-calendar"
 	},
 	"dependencies": {
 		"@mailflare/plugin-sdk": "*"

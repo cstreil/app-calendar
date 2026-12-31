@@ -181,7 +181,15 @@ async function deleteHandler(request: Request, { params }: CalendarEventRoutePar
 	if (!isInboundInvite && existing.mailboxId && input.from) {
 		const attendees = readStoredAttendees(existing.attendees).filter((address) => /^\S+@\S+\.\S+$/.test(address));
 		if (attendees.length) {
-			const file = createCalendarInvitation({ title: existing.title, description: existing.description, location: existing.location, startsAt: existing.startsAt, endsAt: existing.endsAt, uid: existing.id, allDay: existing.allDay, timeZone: existing.timeZone, method: "CANCEL", organizer: input.from, attendees, sequence: (existing.eventSequence ?? 0) + 1, reminderMinutes: null, repeat: "none", repeatDays: [], repeatAnchorDay: null, repeatUntil: null, repeatInterval: 1, repeatWeekday: null, repeatWeek: null, excludedOccurrences: [], overrides: [] });
+			const file = createCalendarInvitation({
+				title: existing.title, description: existing.description, location: existing.location, startsAt: existing.startsAt, endsAt: existing.endsAt, uid: existing.id,
+				allDay: existing.allDay, timeZone: existing.timeZone, method: "CANCEL", organizer: input.from, attendees, sequence: (existing.eventSequence ?? 0) + 1,
+				reminderMinutes: null, repeat: existing.repeat, rrule: existing.rrule, repeatDays: parseCalendarRepeatDays(existing.repeatDays),
+				repeatAnchorDay: existing.repeatAnchorDay, repeatUntil: existing.repeatUntil,
+				repeatInterval: existing.repeat === "weekdays" ? 1 : normalizeRepeatInterval(existing.repeatInterval),
+				repeatWeekday: existing.repeatWeekday, repeatWeek: existing.repeatWeek,
+				excludedOccurrences: parseExcludedOccurrences(existing.excludedOccurrences), overrides: [],
+			});
 			inviteErrors = await sendToAttendees(env, attendees, (to) => sendEmail(env, { userId: user.id, mailboxId: existing.mailboxId!, from: input.from!, to, subject: `Cancelled: ${existing.title}`, text: `This event has been cancelled: ${existing.title}.`, attachments: [{ filename: "invite.ics", type: "text/calendar; charset=utf-8", content: file }] }));
 		}
 	}

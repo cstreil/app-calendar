@@ -49,7 +49,10 @@ async function getHandler(request: Request) {
 			responseRows.push(...chunkResponses);
 		}
 		for (const row of overrideRows) (overrides[row.eventId] ??= []).push({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt });
-		for (const row of responseRows) (occurrenceResponses[row.eventId] ??= []).push({ occurrenceMs: row.occurrenceMs, guest: row.guest, status: row.status });
+		for (const row of responseRows) {
+			// occurrence_ms 0 is the private per-guest ordering row for whole-series answers, not an occurrence.
+			if (row.occurrenceMs > 0) (occurrenceResponses[row.eventId] ??= []).push({ occurrenceMs: row.occurrenceMs, guest: row.guest, status: row.status });
+		}
 	}
 	return NextResponse.json({ events, overrides, occurrenceResponses });
 }
