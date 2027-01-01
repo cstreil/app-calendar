@@ -11,7 +11,7 @@ import { calendarEventColumns, calendarSchemaReady, defaultCalendarUid, ensureCa
 import { insertCalendarEvent, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { chunkIds } from "../system/lib/calendar/chunks";
 import { DEFAULT_REPEAT_DAYS, normalizeCalendarRepeatDays, normalizeRepeatInterval, normalizeRepeatWeek, normalizeRepeatWeekday, parseCalendarOccurrenceId } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
-import { CUSTOM_DAY_LOCKED, editedTimeZone, keepsCustomRepeat, repeatForToolUpdate, shiftCustomSeries } from "../system/lib/calendar/repeat-fields";
+import { CUSTOM_DAY_LOCKED, editedTimeZone, keepsCustomRepeat, repeatForToolUpdate, shiftCustomSeries, shiftRruleUntil, shiftSeriesTimes } from "../system/lib/calendar/repeat-fields";
 import { deleteSeriesRows, shiftOverrides } from "../system/lib/calendar/series-rows";
 import { expandToolEvents } from "@mailflare/plugin-sdk/host/lib/calendar/tool-occurrences";
 import { createCalendarConfirmation, needsCalendarConfirmation } from "../system/lib/calendar/confirmation";
@@ -176,13 +176,17 @@ export async function runCalendarTool(context: CalendarToolContext, name: Calend
 			const startsAt = item.startsAt ? new Date(item.startsAt) : row.startsAt;
 			const endsAt = item.endsAt ? new Date(item.endsAt) : row.endsAt;
 			const timeZone = editedTimeZone(row, item.repeat, item.timeZone);
-			const shifted = keepsCustomRepeat(row, item.repeat) ? shiftCustomSeries(row, startsAt, timeZone) : null;
 			const repeatFields = repeatForToolUpdate(row, item, startsAt, timeZone);
+			const customShift = keepsCustomRepeat(row, item.repeat) ? shiftCustomSeries(row, startsAt, timeZone) : null;
+			const ordinaryShift = row.repeat !== "none" && row.repeat !== "custom" && repeatFields.repeat !== "none" && repeatFields.repeat !== "custom" ? shiftSeriesTimes(row, startsAt, timeZone) : null;
+			const shifted = repeatFields.repeat === "custom" ? customShift : ordinaryShift;
+			const repeatUntil = repeatFields.repeat === "none" ? null : shifted?.moved && row.repeatUntil ? shifted.shift(row.repeatUntil) : row.repeatUntil;
+			const rrule = repeatFields.repeat === "custom" && shifted?.moved ? shiftRruleUntil(repeatFields.rrule, shifted.shift, timeZone, Boolean(row.allDay)) ?? repeatFields.rrule : repeatFields.rrule;
 			// A listed-days or custom repeat steps by its own rule, so its interval is always 1.
 			const effectiveInterval = repeatFields.repeat === "weekdays" || repeatFields.repeat === "custom" ? 1 : item.repeatInterval !== undefined ? normalizeRepeatInterval(item.repeatInterval) : normalizeRepeatInterval(row.repeatInterval);
 			const effectiveWeekday = repeatFields.repeat === "monthly" ? (item.repeatWeekday !== undefined ? normalizeRepeatWeekday(item.repeatWeekday) : normalizeRepeatWeekday(row.repeatWeekday)) : null;
 			const effectiveWeek = repeatFields.repeat === "monthly" ? (item.repeatWeek !== undefined ? normalizeRepeatWeek(item.repeatWeek) : normalizeRepeatWeek(row.repeatWeek)) : null;
-			await updateCalendarEvent(db, { id: row.id, userId: context.user.id }, { title: item.title ?? row.title, description: item.description ?? row.description, location: item.location ?? row.location, startsAt, endsAt, timeZone, color: item.color ? normalizeCalendarColor(item.color) : row.color, ...repeatFields, repeatInterval: effectiveInterval, repeatWeekday: effectiveWeekday, repeatWeek: effectiveWeek, ...(shifted ? { excludedOccurrences: shifted.excludedOccurrences } : {}), attendees: item.attendees ? JSON.stringify(item.attendees) : row.attendees }, { schemaReady: ready, existing: row });
+			await updateCalendarEvent(db, { id: row.id, userId: context.user.id }, { title: item.title ?? row.title, description: item.description ?? row.description, location: item.location ?? row.location, startsAt, endsAt, timeZone, color: item.color ? normalizeCalendarColor(item.color) : row.color, ...repeatFields, rrule, repeatUntil, repeatInterval: effectiveInterval, repeatWeekday: effectiveWeekday, repeatWeek: effectiveWeek, ...(shifted ? { excludedOccurrences: shifted.excludedOccurrences } : {}), attendees: item.attendees ? JSON.stringify(item.attendees) : row.attendees }, { schemaReady: ready, existing: row });
 			if (shifted?.moved) await shiftOverrides(db, context.user.id, row.id, shifted.shift);
 			await recordEventSaved(context.env, context.user.id, row.id, row, item.attendees ? JSON.stringify(item.attendees) : row.attendees);
 		}

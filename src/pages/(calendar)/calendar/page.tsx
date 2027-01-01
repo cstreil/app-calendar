@@ -140,6 +140,42 @@ export default function CalendarPage() {
   })();
   const [pendingAction, setPendingAction] = useState<"save" | string | null>(null);
   const [retryConfirm, setRetryConfirm] = useState<string | null>(null);
+  const [cancelledFailures, setCancelledFailures] = useState<Array<{ id: string; eventId: string; recipient: string; status: string; title: string }>>([]);
+  const [cancelledConfirm, setCancelledConfirm] = useState<string | null>(null);
+  const cancelledGroups = useMemo(() => {
+    const groups = new Map<string, { eventId: string; count: number; hasUnknown: boolean }>();
+    for (const failure of cancelledFailures) {
+      const group = groups.get(failure.eventId) ?? { eventId: failure.eventId, count: 0, hasUnknown: false };
+      group.count += 1;
+      if (failure.status === "unknown") group.hasUnknown = true;
+      groups.set(failure.eventId, group);
+    }
+    return [...groups.values()];
+  }, [cancelledFailures]);
+  async function actCancelled(eventId: string, action: "resend" | "dismiss", confirmUnknown: boolean) {
+    if (pendingAction !== null) return;
+    setPendingAction(`cancel:${eventId}`);
+    try {
+      const response = await authFetch("/api/calendar/outbox/failures", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, eventId, confirmUnknown }),
+      });
+      const result = (await response.json().catch(() => ({}))) as { error?: string; inviteErrors?: string[]; code?: string };
+      if (!response.ok) {
+        toast.error(result.error ?? t("calendar.deliveryRetryFailed"));
+        return;
+      }
+      if (result.inviteErrors?.length) toast.error(t("calendar.inviteFailed"));
+      else if (action === "resend") toast.success(t("calendar.deliveryRetrySent"));
+      setCancelledConfirm(null);
+      setEventsVersion((version) => version + 1);
+    } catch {
+      toast.error(t("calendar.deliveryRetryFailed"));
+    } finally {
+      setPendingAction(null);
+    }
+  }
   const deliveryFailures = useMemo(() => {
     if (!editing) return [];
     const statuses = editing.inviteStatuses ?? {};
@@ -240,7 +276,7 @@ export default function CalendarPage() {
     void authFetch(`/api/calendar/events?start=${start.toISOString()}&end=${end.toISOString()}`)
       .then((response) => {
         if (!response.ok) throw new Error(t("calendar.loadFailed"));
-        return response.json() as Promise<{ events?: Parameters<typeof expandCalendarEvents>[0]; overrides?: CalendarOverridesInput; occurrenceResponses?: Record<string, CalendarOccurrenceResponse[]> }>;
+        return response.json() as Promise<{ events?: Parameters<typeof expandCalendarEvents>[0]; overrides?: CalendarOverridesInput; occurrenceResponses?: Record<string, CalendarOccurrenceResponse[]>; cancelledFailures?: Array<{ id: string; eventId: string; recipient: string; status: string; title: string }> }>;
       })
       .then((data) => {
         if (!active) return;
@@ -251,6 +287,13 @@ export default function CalendarPage() {
       })
       .catch(() => { if (active) toast.error(t("calendar.loadFailed")); })
       .finally(() => { if (active) setLoading(false); });
+    void authFetch("/api/calendar/outbox/failures")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: unknown) => {
+        const failures = (data as { failures?: Array<{ id: string; eventId: string; recipient: string; status: string; title: string }> } | null)?.failures;
+        if (active && failures) setCancelledFailures(failures);
+      })
+      .catch(() => undefined);
     return () => { active = false; };
   }, [today, visibleDate, weekStart, view, eventsVersion, t]);
 
@@ -737,6 +780,28 @@ export default function CalendarPage() {
       <UpcomingSidebar events={events} onSelect={editEvent} />
 
       <section aria-busy={loading} className="min-h-0 min-w-0 flex-1 rounded-t-3xl bg-white flex flex-col overflow-hidden">
+        {cancelledGroups.length > 0 && <div className="space-y-1 border-b border-neutral-100 bg-white px-4 py-2 text-xs text-neutral-600">
+          {cancelledGroups.map((group) => {
+            const confirming = cancelledConfirm === group.eventId;
+            return (
+              <div key={group.eventId} className="flex flex-wrap items-center gap-2">
+                <span>{t("calendar.cancelledNotDelivered", { count: group.count })}</span>
+                {confirming ? (
+                  <>
+                    <span>{t("calendar.deliveryUnknownConfirm")}</span>
+                    <Button size="sm" variant="outline" disabled={pendingAction !== null} onClick={() => void actCancelled(group.eventId, "resend", true)}>{t("calendar.deliveryRetry")}</Button>
+                    <Button size="sm" variant="ghost" onClick={() => setCancelledConfirm(null)}>{t("common.cancel")}</Button>
+                  </>
+                ) : (
+                  <>
+                    <Button size="sm" variant="ghost" disabled={pendingAction !== null} onClick={() => group.hasUnknown ? setCancelledConfirm(group.eventId) : void actCancelled(group.eventId, "resend", false)}>{t("calendar.deliveryRetry")}</Button>
+                    <Button size="sm" variant="ghost" disabled={pendingAction !== null} onClick={() => void actCancelled(group.eventId, "dismiss", false)}>{t("calendar.cancelledDismiss")}</Button>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>}
         <div className="min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain">
           {view === "month" ? (
             <MonthGrid month={visibleDate} today={today} events={events} currentTime={currentTime}

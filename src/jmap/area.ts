@@ -4,6 +4,7 @@ import { calendarChanges, calendarGet, calendarSet } from "./calendar";
 import {
 	CALENDARS_CAPABILITY,
 	CALENDARS_PARSE_CAPABILITY,
+	CALENDARS_VENDOR_CAPABILITY,
 	CALENDAR_LIMITS,
 	calendarEventChanges,
 	calendarEventCopy,
@@ -46,7 +47,10 @@ const adapter: JmapAreaAdapter = {
 	area: "calendars",
 	capability: CALENDARS_CAPABILITY,
 	sessionCapability: {},
-	extraCapabilities: [{ capability: CALENDARS_PARSE_CAPABILITY, sessionCapability: {} }],
+	extraCapabilities: [
+		{ capability: CALENDARS_PARSE_CAPABILITY, sessionCapability: {} },
+		{ capability: CALENDARS_VENDOR_CAPABILITY, sessionCapability: {}, accountCapability: {}, primaryAccount: true },
+	],
 	eventTypes: ["Calendar", "CalendarEvent", "ParticipantIdentity", "CalendarEventNotification"],
 	accountCapability: calendarAccountCapability,
 	methods: {

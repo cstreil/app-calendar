@@ -11,7 +11,7 @@ import { LIST_PAGE, MAX_LISTED } from "@mailflare/plugin-sdk/host/lib/dav/common
 export { LIST_PAGE, MAX_LISTED };
 import { inviteEventId } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
 import { calendarEventColumns, calendarEventUid, calendarSchemaReady, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
-import { rowsHash } from "./calendar-merge";
+import { decideCalendarBody } from "./calendar-merge";
 import { nativeResourceName, type CalendarResource, type EventRow } from "./calendar-render";
 
 type Env = Pick<CloudflareEnv, "DB">;
@@ -53,7 +53,7 @@ type OccurrenceOverrideRow = typeof calendarEventOverrides.$inferSelect;
  * synthetic override row, so the same CalDAV renderer/merger that handles DAV override rows renders it as a
  * RECURRENCE-ID VEVENT and removes its instant from the master's EXDATEs.
  */
-function occurrenceOverrideRow(master: EventRow, row: OccurrenceOverrideRow): EventRow {
+export function occurrenceOverrideRow(master: EventRow, row: OccurrenceOverrideRow): EventRow {
 	return {
 		...master,
 		id: row.id,
@@ -167,17 +167,21 @@ export async function withOverrides(env: Env, userId: string, resources: Calenda
 }
 
 /**
- * Attach the body a client PUT to the DAV-written resources (their overrides must be loaded already): `stored.fresh` says
- * no row changed since it was written. Kept apart from withOverrides because only the resources that are answered need it.
+ * Attach the canonical body (decideCalendarBody) for the DAV-written resources whose bodies are answered, using the
+ * same stored-vs-rows decision as JMAP. Kept apart from withOverrides because only answered resources need bodies.
  */
-export async function withStored(env: Env, userId: string, resources: CalendarResource[]): Promise<CalendarResource[]> {
+export async function withStored(env: Env, userId: string, resources: CalendarResource[], userZone?: string | null): Promise<CalendarResource[]> {
 	const byId = new Map(resources.filter(isDavMaster).map((resource) => [resource.id, resource]));
 	const ids = [...byId.keys()];
 	for (let i = 0; i < ids.length; i += OVERRIDE_CHUNK) {
 		const rows = await getDb(env).select({ id: davCalendarObjects.id, body: davCalendarObjects.body, rowsHash: davCalendarObjects.rowsHash }).from(davCalendarObjects).where(and(eq(davCalendarObjects.userId, userId), inArray(davCalendarObjects.id, ids.slice(i, i + OVERRIDE_CHUNK))));
 		for (const row of rows) {
 			const resource = byId.get(row.id)!;
-			if (row.body !== null) resource.stored = { body: row.body, fresh: row.rowsHash !== null && row.rowsHash === (await rowsHash(resource.master, resource.overrides)) };
+			const decision = await decideCalendarBody({
+				storedBody: row.body, storedRowsHash: row.rowsHash ?? null, master: resource.master, overrides: resource.overrides, userZone,
+				resource: { id: resource.id, name: resource.name, uid: resource.uid },
+			});
+			if (decision.body !== null) resource.stored = { body: decision.body };
 		}
 	}
 	return resources;
@@ -192,7 +196,7 @@ export function releaseStored(resources: CalendarResource[]): void {
  * The visible resources behind a set of href names, in one query per chunk (`bodies` false: without the stored bodies, which the caller loads with `withStored` in planned chunks). A name only matches the resource that
  * is served under exactly that name: `<id>.ics` for a native event, the stored name for a DAV-created one.
  */
-export async function loadCalendarByNames(env: Env, userId: string, names: string[], bodies = true, token?: object): Promise<CalendarResource[]> {
+export async function loadCalendarByNames(env: Env, userId: string, names: string[], bodies = true, token?: object, userZone?: string | null): Promise<CalendarResource[]> {
 	if (!names.length) return [];
 	const wanted = new Set(names);
 	const callToken = token ?? {};
@@ -201,7 +205,7 @@ export async function loadCalendarByNames(env: Env, userId: string, names: strin
 		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, or(inArray(calendarEvents.id, names.map((name) => name.replace(/\.ics$/, ""))), inArray(davCalendarObjects.name, names))))
 		.orderBy(asc(calendarEvents.id));
 	const resources = await withOverrides(env, userId, rows.map((row) => toResource(row as unknown as Joined)).filter((resource) => wanted.has(resource.name)), callToken);
-	return bodies ? withStored(env, userId, resources) : resources;
+	return bodies ? withStored(env, userId, resources, userZone) : resources;
 }
 
 /**

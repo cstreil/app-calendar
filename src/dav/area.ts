@@ -83,7 +83,7 @@ export async function* respondCalendar(ctx: DavContext, resources: CalendarResou
 	if (!resources.length) yield [];
 	const bodies = wantsCalendarBody(wanted);
 	for (const plan of planCalendarChunks(resources)) {
-		if (bodies) await withStored(ctx.env, ctx.userId, plan);
+		if (bodies) await withStored(ctx.env, ctx.userId, plan, ctx.timeZone);
 		yield await Promise.all(plan.map((resource) => memberResponse("calendars", ctx, calendarMember(resource, seqs, ctx.timeZone), wanted)));
 		releaseStored(plan);
 	}
@@ -207,7 +207,7 @@ const adapter: DavAreaAdapter = {
 		return this.loadMeta(ctx, name);
 	},
 	async loadMeta(ctx, name) {
-		const [resource] = await loadCalendarByNames(ctx.env, ctx.userId, [name], true, ctx.request);
+		const [resource] = await loadCalendarByNames(ctx.env, ctx.userId, [name], true, ctx.request, ctx.timeZone);
 		return resource ? calendarMember(resource, await etagSeqs(ctx.env, calendarCollectionId(ctx.userId), [resource.id]), ctx.timeZone) : null;
 	},
 	multigetSize: CALENDAR_CHUNK,

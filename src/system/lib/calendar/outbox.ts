@@ -1,6 +1,6 @@
 import { and, asc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { getDb, type AppDatabase } from "@mailflare/plugin-sdk/host/db";
-import { calendarEvents, calendarItipOutbox, calendarItipOutboxContent, messageAttachments, messages, users } from "@mailflare/plugin-sdk/host/db/schema";
+import { calendarEvents, calendarItipOutbox, calendarItipOutboxContent, davChanges, messageAttachments, messages, users } from "@mailflare/plugin-sdk/host/db/schema";
 import { isEmailAppOn } from "@mailflare/plugin-sdk/host/lib/apps/mail-app";
 import { calendarEventColumns, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { answerICloudInvitation, dmarcDomainFromDetail, extractICloudInvitationLink, isAppleAuthenticatedSender, isICloudOrganizer, maskICloudSecret, parseStoredInviteAnswer } from "@mailflare/plugin-sdk/host/lib/calendar/icloud-reply";
@@ -65,6 +65,11 @@ const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 6 * 6
 const RETRY_WINDOW_MS = 24 * 60 * 60_000;
 
 const FINISHED_STATUSES = ["sent", "refused", "unknown", "expired", "failed", "skipped"] as const;
+const FAILED_DELIVERY_STATUSES = ["refused", "unknown", "expired", "failed", "skipped"] as const;
+/** Failed cancellations stay visible for 30 days so a deleted event's failure remains findable. */
+export const OUTBOX_FAILURE_PURGE_AGE_MS = 30 * 24 * 60 * 60_000;
+/** Conservative D1 statement charge per delivered row when a Worker queue invocation shares one budget. */
+export const OUTBOX_STATEMENTS_PER_ROW = 50;
 
 export type OutboxDraft = {
 	id: string;
@@ -110,6 +115,7 @@ export type InviteDeliveryStatus = {
 	error?: string | null;
 	/** Short machine reason, e.g. "gone" when Apple deleted the event. */
 	reason?: string;
+	sequence?: number;
 	revision?: number;
 	updatedAt?: number;
 };
@@ -511,6 +517,22 @@ async function hasNewerOutboxRow(db: AppDatabase, row: OutboxRow, v2: boolean): 
 	}
 }
 
+/** True for a non-CANCEL pending row whose event was deleted: such a notice must never be sent after rollback/upgrade. */
+async function eventDeletedForRow(db: AppDatabase, row: Pick<OutboxRow, "method" | "eventId" | "userId">): Promise<boolean> {
+	if (row.method === "CANCEL") return false;
+	try {
+		const [event] = await db.select({ id: calendarEvents.id }).from(calendarEvents)
+			.where(and(eq(calendarEvents.id, row.eventId), eq(calendarEvents.userId, row.userId))).limit(1);
+		if (event) return false;
+		const [destroyed] = await db.select({ key: davChanges.objectKey }).from(davChanges)
+			.where(and(eq(davChanges.collectionId, `cal:${row.userId}`), eq(davChanges.objectKey, row.eventId), eq(davChanges.changeType, "destroyed"))).limit(1);
+		return !!destroyed;
+	} catch (error) {
+		if (isMissingTableError(error) || isMissingColumnError(error) || error instanceof TypeError) return false;
+		throw error;
+	}
+}
+
 async function expireStaleRow(db: AppDatabase, row: OutboxRow, v2: boolean, nowRef: Date, error = "A newer update replaced this notice"): Promise<void> {
 	const doneAt = freshNow(nowRef);
 	await markOutboxRow(db, row.id, {
@@ -540,6 +562,7 @@ export function parseInviteStatuses(extra: string | null | undefined): Record<st
 		result[address] = {
 			state: entry.state as InviteDeliveryState,
 			...(typeof entry.reason === "string" && /^[a-z0-9_-]{1,64}$/i.test(entry.reason) ? { reason: entry.reason } : {}),
+			...(typeof entry.sequence === "number" ? { sequence: entry.sequence } : {}),
 			...(typeof entry.revision === "number" ? { revision: entry.revision } : {}),
 			...(typeof entry.updatedAt === "number" ? { updatedAt: entry.updatedAt } : {}),
 		};
@@ -563,11 +586,15 @@ async function recordInviteStatus(db: AppDatabase, row: OutboxRow, state: Invite
 		const statuses = parseInviteStatuses(eventRow.extra);
 		const key = row.recipient.trim().toLowerCase();
 		const revision = row.revision ?? 0;
+		const sequence = row.sequence ?? 0;
 		const existing = statuses[key];
-		if (existing && typeof existing.revision === "number" && existing.revision > revision) return;
+		const existingSequence = existing?.sequence ?? -1;
+		if (existing && existingSequence > sequence) return;
+		if (existing && existingSequence === sequence && (existing.revision ?? 0) > revision) return;
 		statuses[key] = {
 			state,
 			...(reason && /^[a-z0-9_-]{1,64}$/i.test(reason) ? { reason } : {}),
+			sequence,
 			revision,
 			updatedAt: Date.now(),
 		};
@@ -587,12 +614,12 @@ export async function inviteStatusesForEvents(db: AppDatabase, rows: Array<{ id:
 	if (!rows.length || !(await outboxTableReady(db))) return result;
 	const v2 = await outboxColumnsReady(db);
 	const columns = v2
-		? { eventId: calendarItipOutbox.eventId, recipient: calendarItipOutbox.recipient, status: calendarItipOutbox.status, updatedAt: calendarItipOutbox.updatedAt, revision: calendarItipOutbox.revision }
-		: { eventId: calendarItipOutbox.eventId, recipient: calendarItipOutbox.recipient, status: calendarItipOutbox.status, updatedAt: calendarItipOutbox.updatedAt };
+		? { eventId: calendarItipOutbox.eventId, recipient: calendarItipOutbox.recipient, status: calendarItipOutbox.status, updatedAt: calendarItipOutbox.updatedAt, sequence: calendarItipOutbox.sequence, revision: calendarItipOutbox.revision }
+		: { eventId: calendarItipOutbox.eventId, recipient: calendarItipOutbox.recipient, status: calendarItipOutbox.status, updatedAt: calendarItipOutbox.updatedAt, sequence: calendarItipOutbox.sequence };
 	const ids = rows.map((row) => row.id);
 	for (let index = 0; index < ids.length; index += 80) {
 		const chunk = ids.slice(index, index + 80);
-		const outboxRows = await db.select(columns as never).from(calendarItipOutbox).where(inArray(calendarItipOutbox.eventId, chunk)) as unknown as Array<{ eventId: string; recipient: string; status: string; updatedAt?: Date | null; revision?: number | null }>;
+		const outboxRows = await db.select(columns as never).from(calendarItipOutbox).where(inArray(calendarItipOutbox.eventId, chunk)) as unknown as Array<{ eventId: string; recipient: string; status: string; updatedAt?: Date | null; sequence?: number | null; revision?: number | null }>;
 		for (const outboxRow of outboxRows) {
 			const state = normalizeDeliveryState(outboxRow.status);
 			if (!state) continue;
@@ -600,16 +627,167 @@ export async function inviteStatusesForEvents(db: AppDatabase, rows: Array<{ id:
 			const key = outboxRow.recipient.trim().toLowerCase();
 			if (!key) continue;
 			const revision = outboxRow.revision ?? 0;
+			const sequence = outboxRow.sequence ?? 0;
 			const existing = map[key];
-			if (existing && typeof existing.revision === "number" && existing.revision >= revision) continue;
+			const existingSequence = existing?.sequence ?? -1;
+			if (existing && (existingSequence > sequence || (existingSequence === sequence && (existing.revision ?? 0) >= revision))) continue;
 			map[key] = {
 				state,
+				sequence,
 				revision,
 				...(outboxRow.updatedAt ? { updatedAt: asDate(outboxRow.updatedAt)?.getTime() ?? Date.now() } : {}),
 			};
 		}
 	}
 	return result;
+}
+
+export type FailedCancellation = {
+	id: string;
+	eventId: string;
+	uid: string;
+	recipient: string;
+	recurrenceId: string;
+	sequence: number;
+	revision: number;
+	status: string;
+	title: string;
+	createdAt: number;
+	updatedAt: number;
+};
+
+export type FailedCancellationDelivery = { ok: true; delivered: string[]; failed: { recipient: string; error: string }[]; unconfirmed?: { recipient: string; reason: string }[] } | { ok: false; code: "notFound" | "notFailed" | "confirmUnknown" | "contentMissing"; error: string };
+
+type CancellationRow = OutboxRow & { status?: string; lastError?: string | null; revision?: number | null };
+
+async function cancellationRows(db: AppDatabase, userId: string, v2: boolean): Promise<CancellationRow[]> {
+	const base = outboxColumns(v2) as never;
+	return await db.select(base).from(calendarItipOutbox)
+		.where(and(eq(calendarItipOutbox.userId, userId), eq(calendarItipOutbox.method, "CANCEL"))) as unknown as CancellationRow[];
+}
+
+function latestCancellations(rows: CancellationRow[]): CancellationRow[] {
+	const latest = new Map<string, CancellationRow>();
+	const rank = (row: CancellationRow) => [row.sequence ?? 0, row.revision ?? 0, asDate(row.updatedAt)?.getTime() ?? 0];
+	for (const row of rows) {
+		const key = `${row.eventId}\u0000${row.recipient.trim().toLowerCase()}\u0000${row.recurrenceId}`;
+		const current = latest.get(key);
+		if (!current) { latest.set(key, row); continue; }
+		const a = rank(row); const b = rank(current);
+		if (a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] >= b[2])))) latest.set(key, row);
+	}
+	return [...latest.values()];
+}
+
+function failedStatus(status: string | undefined): boolean {
+	return status === "refused" || status === "unknown" || status === "expired" || status === "failed" || status === "skipped";
+}
+
+/** Failed cancellations for one user, including those of deleted events or removed guests; newest first. */
+export async function listFailedCancellations(db: AppDatabase, userId: string): Promise<FailedCancellation[]> {
+	if (!(await outboxTableReady(db))) return [];
+	const v2 = await outboxColumnsReady(db);
+	const rows = latestCancellations(await cancellationRows(db, userId, v2)).filter((row) => failedStatus(row.status));
+	if (!rows.length) return [];
+	const contentTitles = new Map<string, string>();
+	const ids = [...new Set(rows.map((row) => row.contentId).filter((id): id is string => !!id))];
+	if (v2 && ids.length) {
+		for (let index = 0; index < ids.length; index += 80) {
+			const part = await db.select({ id: calendarItipOutboxContent.id, subject: calendarItipOutboxContent.subject, textBody: calendarItipOutboxContent.textBody })
+				.from(calendarItipOutboxContent).where(inArray(calendarItipOutboxContent.id, ids.slice(index, index + 80)));
+			for (const content of part) contentTitles.set(content.id, content.subject ?? content.textBody ?? "");
+		}
+	}
+	return rows.map((row) => {
+		const subject = row.contentId ? contentTitles.get(row.contentId) ?? "" : row.subject ?? "";
+		const title = subject.replace(/^Cancelled:\s*/i, "").trim() || row.eventId;
+		return {
+			id: row.id,
+			eventId: row.eventId,
+			uid: row.uid,
+			recipient: row.recipient,
+			recurrenceId: row.recurrenceId,
+			sequence: row.sequence,
+			revision: row.revision ?? 0,
+			status: row.status ?? "refused",
+			title,
+			createdAt: asDate(row.createdAt)?.getTime() ?? 0,
+			updatedAt: asDate(row.updatedAt)?.getTime() ?? 0,
+		};
+	}).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+async function retryOutboxId(rowId: string, revision: number): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${rowId}\n${revision}`));
+	return `obx_${[...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** Sends a stored failed CANCEL row again with a fresh revision; unknown requires explicit confirmation. */
+export async function resendFailedCancellation(env: CloudflareEnv, userId: string, rowId: string, options: { confirmUnknown?: boolean; allowedMailboxIds?: string[] | null } = {}): Promise<FailedCancellationDelivery> {
+	const db = getDb(env);
+	if (!(await outboxTableReady(db))) return { ok: false, code: "notFound", error: "No failed cancellation was found" };
+	const v2 = await outboxColumnsReady(db);
+	const [row] = await db.select(outboxColumns(v2) as never).from(calendarItipOutbox)
+		.where(and(eq(calendarItipOutbox.id, rowId), eq(calendarItipOutbox.userId, userId), eq(calendarItipOutbox.method, "CANCEL"))).limit(1) as unknown as CancellationRow[];
+	if (!row) return { ok: false, code: "notFound", error: "No failed cancellation was found" };
+	if (!failedStatus(row.status)) return { ok: false, code: "notFailed", error: "This cancellation was already handled" };
+	if (row.status === "unknown" && options.confirmUnknown !== true) {
+		return { ok: false, code: "confirmUnknown", error: "Delivery could not be confirmed. Confirm sending the cancellation again." };
+	}
+	if (options.allowedMailboxIds && (!row.mailboxId || !options.allowedMailboxIds.includes(row.mailboxId))) {
+		return { ok: false, code: "notFound", error: "Sending requires permission for this mailbox" };
+	}
+	if (v2) {
+		if (!row.contentId) return { ok: false, code: "contentMissing", error: "The cancellation content is no longer available" };
+		const [content] = await db.select({ id: calendarItipOutboxContent.id }).from(calendarItipOutboxContent).where(eq(calendarItipOutboxContent.id, row.contentId)).limit(1);
+		if (!content) return { ok: false, code: "contentMissing", error: "The cancellation content is no longer available" };
+	} else if (!row.icsBody) {
+		return { ok: false, code: "contentMissing", error: "The cancellation content is no longer available" };
+	}
+	const revision = await nextOutboxRevision(db, { userId, eventId: row.eventId, uid: row.uid, method: row.method, recipient: row.recipient, recurrenceId: row.recurrenceId, sequence: row.sequence });
+	const id = await retryOutboxId(row.id, revision);
+	const now = new Date();
+	const values: Record<string, unknown> = {
+		id, userId, eventId: row.eventId, uid: row.uid, method: row.method, recipient: row.recipient,
+		recurrenceId: row.recurrenceId, sequence: row.sequence, revision, mailboxId: row.mailboxId, fromAddress: row.fromAddress,
+		status: "pending", attempts: 0, lastError: null, createdAt: now, updatedAt: now, sentAt: null,
+	};
+	if (v2) {
+		values.contentId = row.contentId;
+		values.nextAttemptAt = null;
+		values.claimedAt = null;
+	} else {
+		values.subject = row.subject;
+		values.textBody = row.textBody;
+		values.icsBody = row.icsBody;
+	}
+	const statement = db.insert(calendarItipOutbox).values(values as typeof calendarItipOutbox.$inferInsert).onConflictDoNothing();
+	if (typeof (db as unknown as { batch?: unknown }).batch === "function") await db.batch([statement] as never);
+	else await statement;
+	const delivered = await deliverOutboxPlan(env, encodeOutboxPlanId({ ids: [id] }), { allowedMailboxIds: options.allowedMailboxIds ?? null });
+	return { ok: true, delivered: delivered.delivered, failed: delivered.failed, ...(delivered.unconfirmed ? { unconfirmed: delivered.unconfirmed } : {}) };
+}
+
+/** Hides failed cancellation notice rows for one id or event; frees their shared content when unreferenced. */
+export async function dismissFailedCancellations(db: AppDatabase, userId: string, input: { id?: string; eventId?: string }): Promise<number> {
+	if (!(await outboxTableReady(db))) return 0;
+	const v2 = await outboxColumnsReady(db);
+	const match = input.id
+		? eq(calendarItipOutbox.id, input.id)
+		: input.eventId ? eq(calendarItipOutbox.eventId, input.eventId) : undefined;
+	if (!match) return 0;
+	const rows = await db.select({ id: calendarItipOutbox.id }).from(calendarItipOutbox)
+		.where(and(eq(calendarItipOutbox.userId, userId), eq(calendarItipOutbox.method, "CANCEL"), inArray(calendarItipOutbox.status, [...FAILED_DELIVERY_STATUSES]), match));
+	let dismissed = 0;
+	for (let index = 0; index < rows.length; index += 80) {
+		const ids = rows.slice(index, index + 80).map((row) => row.id);
+		await db.delete(calendarItipOutbox).where(and(eq(calendarItipOutbox.userId, userId), inArray(calendarItipOutbox.id, ids)));
+		dismissed += ids.length;
+	}
+	if (v2 && dismissed) {
+		await db.delete(calendarItipOutboxContent).where(sql`not exists (select 1 from ${calendarItipOutbox} where ${calendarItipOutbox.contentId} = ${calendarItipOutboxContent.id})`);
+	}
+	return dismissed;
 }
 
 /** Next revision for an explicit user retry of one guest's notice (never reused). */
@@ -930,8 +1108,12 @@ async function deliverAndRecord(
 		result.delivered.push(recipient);
 		return "delivered";
 	}
-	if (outcome.failure === "deferred") {
+		if (outcome.failure === "deferred") {
 		if (persisted) {
+			if (await eventDeletedForRow(db, row)) {
+				await expireStaleRow(db, row, v2, nowRef, "The event was deleted; this notice was not sent");
+				return "expired";
+			}
 			if (v2 && await hasNewerOutboxRow(db, row, v2)) {
 				await expireStaleRow(db, row, v2, nowRef);
 				return "expired";
@@ -948,6 +1130,10 @@ async function deliverAndRecord(
 	const error = outcome.error;
 	if (persisted) {
 		if (outcome.failure === "temporary") {
+			if (await eventDeletedForRow(db, row)) {
+				await expireStaleRow(db, row, v2, nowRef, "The event was deleted; this notice was not sent");
+				return "expired";
+			}
 			if (v2 && await hasNewerOutboxRow(db, row, v2)) {
 				await expireStaleRow(db, row, v2, nowRef);
 				return "expired";
@@ -1125,6 +1311,10 @@ export async function deliverOutboxPlan(env: CloudflareEnv, planId: string, opti
 			continue;
 		}
 		if (row.status === "pending") {
+			if (await eventDeletedForRow(db, row)) {
+				await expireStaleRow(db, row, v2, nowRef, "The event was deleted; this notice was not sent");
+				continue;
+			}
 			if (v2 && await hasNewerOutboxRow(db, row, v2)) {
 				await expireStaleRow(db, row, v2, nowRef);
 				continue;
@@ -1237,9 +1427,13 @@ export async function deliverPendingOutbox(env: CloudflareEnv, now: Date = new D
 	}
 	counts.expired += stalePending.length;
 
-	// 3. Finished rows are deleted after 7 days, with their addresses and ICS bodies; unreferenced shared content goes too.
+	// 3. Sent rows are deleted after 7 days; failed rows (e.g. a deleted event's CANCEL) stay findable for 30 days.
+	const failurePurgeCutoff = new Date(nowRef.getTime() - OUTBOX_FAILURE_PURGE_AGE_MS);
 	const finished = await db.select({ id: calendarItipOutbox.id }).from(calendarItipOutbox)
-		.where(and(inArray(calendarItipOutbox.status, [...FINISHED_STATUSES]), lt(calendarItipOutbox.updatedAt, purgeCutoff)));
+		.where(or(
+			and(inArray(calendarItipOutbox.status, [...FINISHED_STATUSES]), lt(calendarItipOutbox.updatedAt, purgeCutoff), or(ne(calendarItipOutbox.method, "CANCEL"), eq(calendarItipOutbox.status, "sent"))),
+			and(eq(calendarItipOutbox.method, "CANCEL"), inArray(calendarItipOutbox.status, [...FAILED_DELIVERY_STATUSES]), lt(calendarItipOutbox.updatedAt, failurePurgeCutoff)),
+		));
 	for (let index = 0; index < finished.length; index += 80) {
 		const ids = finished.slice(index, index + 80).map((row) => row.id);
 		await db.delete(calendarItipOutbox).where(inArray(calendarItipOutbox.id, ids));
@@ -1254,6 +1448,12 @@ export async function deliverPendingOutbox(env: CloudflareEnv, now: Date = new D
 		? or(isNull(calendarItipOutbox.nextAttemptAt), lte(calendarItipOutbox.nextAttemptAt, nowRef))
 		: lte(calendarItipOutbox.updatedAt, nowRef);
 	const allowedCondition = allowedMailboxes ? inArray(calendarItipOutbox.mailboxId, [...allowedMailboxes]) : undefined;
+	const budget = options.statementBudget;
+	const maxByBudget = budget ? Math.min(JOB_DELIVERY_ROWS, Math.max(0, Math.floor((budget.maxStatements - budget.statements) / OUTBOX_STATEMENTS_PER_ROW))) : JOB_DELIVERY_ROWS;
+	if (budget && maxByBudget <= 0) {
+		if (await hasDuePendingForContinuation(db, v2, nowRef, allowedMailboxes)) budget.deferred = true;
+		return counts;
+	}
 	const rows = await db.select(outboxColumns(v2) as never).from(calendarItipOutbox)
 		.where(and(
 			eq(calendarItipOutbox.status, "pending"),
@@ -1262,13 +1462,18 @@ export async function deliverPendingOutbox(env: CloudflareEnv, now: Date = new D
 			allowedCondition,
 		))
 		.orderBy(asc(calendarItipOutbox.createdAt), asc(calendarItipOutbox.id))
-		.limit(JOB_DELIVERY_ROWS) as unknown as OutboxRow[];
+		.limit(maxByBudget) as unknown as OutboxRow[];
 	if (!rows.length) return counts;
 	const emailOn = await isEmailAppOn(env);
 	const payload: OutboxPlanPayload = { ids: rows.map((row) => row.id) };
 	const result: OutboxDeliveryResult = { planId: "", delivered: [], failed: [] };
 	for (const row of rows) {
 		if (allowedMailboxes && (!row.mailboxId || !allowedMailboxes.has(row.mailboxId))) { counts.skipped++; continue; }
+		if (await eventDeletedForRow(db, row)) {
+			await expireStaleRow(db, row, v2, nowRef, "The event was deleted; this notice was not sent");
+			counts.expired++;
+			continue;
+		}
 		if (v2 && await hasNewerOutboxRow(db, row, v2)) {
 			await expireStaleRow(db, row, v2, nowRef);
 			counts.expired++;
@@ -1276,6 +1481,7 @@ export async function deliverPendingOutbox(env: CloudflareEnv, now: Date = new D
 		}
 		if (isMailRow(row) && !emailOn) continue;
 		if (!(await claimOutboxRow(db, row.id, nowRef, v2))) continue;
+		if (budget) budget.statements += OUTBOX_STATEMENTS_PER_ROW;
 		const category = await deliverAndRecord(env, db, row, payload, true, v2, nowRef, result);
 		if (category === "delivered") counts.delivered++;
 		else if (category === "deferred") counts.skipped++;

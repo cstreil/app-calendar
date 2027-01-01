@@ -2,7 +2,7 @@ import type { calendarEvents } from "@mailflare/plugin-sdk/host/db/schema";
 import { buildVevent, eventZone, type FeedEvent } from "../system/lib/calendar/feed";
 import { formatIcsUtc, joinIcsLines } from "@mailflare/plugin-sdk/host/lib/calendar/ics";
 import { buildVtimezone } from "../system/lib/calendar/vtimezone";
-import { feedRow, mergeCalendarBody } from "./calendar-merge";
+import { feedRow } from "./calendar-merge";
 
 export type EventRow = typeof calendarEvents.$inferSelect;
 
@@ -15,8 +15,8 @@ export type CalendarResource = {
 	overrides: EventRow[];
 	/** Bytes of the stored body (the `size` column), known without loading it; undefined for a native event. */
 	size?: number;
-	/** The iCalendar text a client PUT, for a resource a DAV client wrote; `fresh` when no row changed since (see rowsHash). */
-	stored?: { body: string; fresh: boolean };
+	/** The canonical body decided by decideCalendarBody (stored or merged from rows), for resources that have one. */
+	stored?: { body: string };
 };
 
 /** The href segment of a resource: the stored name of a DAV-created one, `<id>.ics` for a native event. */
@@ -37,10 +37,7 @@ export function resourceUpdatedAt(resource: CalendarResource): Date {
  * VALARM (spec 7.3), and an all-day event that has no zone of its own gets its dates in `userZone`.
  */
 export function renderCalendarObject(resource: CalendarResource, userZone?: string | null): string {
-	if (resource.stored?.fresh) return resource.stored.body;
-	// A Mailflare-side edit of a DAV event: the mapped properties are rewritten into what the client sent (spec 7.3).
-	const merged = resource.stored && mergeCalendarBody(resource.stored.body, resource, userZone);
-	if (merged) return merged;
+	if (resource.stored?.body !== undefined) return resource.stored.body;
 	const { master, overrides, uid } = resource;
 	const overridden = new Set(overrides.flatMap((row) => (row.recurrenceId ? [row.recurrenceId.getTime()] : [])));
 	const parts: { event: FeedEvent; recurrenceId?: Date }[] = [{ event: feedRow(master, overridden) }];

@@ -45,7 +45,7 @@ export default definePlugin({
 	},
 	hooks: {
 		"queue:job": {
-			handler: async ({ job, payload, env }) => {
+			handler: async ({ job, payload, env, budget }) => {
 				if (job !== "calendar-itip-outbox" || !env) return;
 				const data = payload && typeof payload === "object" ? payload as { allowedMailboxIds?: unknown } : {};
 				let allowedMailboxIds: string[] | null = null;
@@ -54,7 +54,10 @@ export default definePlugin({
 					allowedMailboxIds = data.allowedMailboxIds as string[];
 				}
 				const { deliverPendingOutbox } = await import("./system/lib/calendar/outbox");
-				await deliverPendingOutbox(env as CloudflareEnv, new Date(), allowedMailboxIds ? { allowedMailboxIds } : {});
+				await deliverPendingOutbox(env as CloudflareEnv, new Date(), {
+					...(allowedMailboxIds ? { allowedMailboxIds } : {}),
+					...(budget ? { statementBudget: budget } : {}),
+				});
 			},
 		},
 	},

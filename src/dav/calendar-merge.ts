@@ -3,6 +3,7 @@ import { escapeIcsText, formatIcsUtc } from "@mailflare/plugin-sdk/host/lib/cale
 import { parseIcsDate } from "@mailflare/plugin-sdk/host/lib/calendar/invite";
 import { buildVtimezone } from "../system/lib/calendar/vtimezone";
 import { parseCalendarRepeatDays, parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
+import { zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { expandRrule, parseRrule, repeatMatchesRule } from "@mailflare/plugin-sdk/host/lib/calendar/rrule";
 import {
 	firstRawProp, isRawComponent, isRawProp, makeRawComponent, makeRawProp, parseRawCalendar, rawChildren, rawPropFromText, rawProps,
@@ -32,6 +33,35 @@ export async function rowsHash(master: EventRow, overrides: EventRow[]): Promise
 	const ordered = [...overrides].sort((a, b) => (seconds(a.recurrenceId) ?? 0) - (seconds(b.recurrenceId) ?? 0));
 	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([project(master), ...ordered.map(project)])));
 	return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export type CalendarBodyDecision = { body: string | null; source: "stored" | "merged" | "rows" };
+
+/**
+ * The one place all calendar readers decide between the stored body and the rows: a body whose rowsHash still matches
+ * the current rows is returned byte for byte; a stale body is merged from the rows so mapped edits win and unmapped
+ * lines survive; an unreadable body (or no body) falls back to null, meaning the caller renders from rows.
+ */
+export async function decideCalendarBody(input: {
+	storedBody: string | null;
+	storedRowsHash: string | null;
+	master: EventRow;
+	overrides: EventRow[];
+	userZone?: string | null;
+	resource?: { id?: string; name?: string; uid?: string };
+}): Promise<CalendarBodyDecision> {
+	if (input.storedBody === null) return { body: null, source: "rows" };
+	if (input.storedRowsHash !== null && input.storedRowsHash === await rowsHash(input.master, input.overrides)) {
+		return { body: input.storedBody, source: "stored" };
+	}
+	const merged = mergeCalendarBody(input.storedBody, {
+		id: input.resource?.id ?? input.master.id,
+		name: input.resource?.name ?? `${input.master.id}.ics`,
+		uid: input.resource?.uid ?? "",
+		master: input.master,
+		overrides: input.overrides,
+	}, input.userZone);
+	return merged === null ? { body: null, source: "rows" } : { body: merged, source: "merged" };
 }
 
 /** The properties the rows own. Everything else a client sent is kept as it was. */
@@ -99,8 +129,26 @@ function storedRuleStillMatches(row: EventRow, storedRule: string, zone: string)
 	return repeatMatchesRule(storedRule, { ...candidate, repeatUntil: new Date(expected) }, row.startsAt, zone);
 }
 
+function floatingStamp(value: Date, zone: string): string {
+	const fields = zonedDateFields(value, zone);
+	const pad = (number: number) => String(number).padStart(2, "0");
+	return `${fields.getUTCFullYear()}${pad(fields.getUTCMonth() + 1)}${pad(fields.getUTCDate())}T${pad(fields.getUTCHours())}${pad(fields.getUTCMinutes())}${pad(fields.getUTCSeconds())}`;
+}
+
 function desiredProperties(row: EventRow, resource: CalendarResource, stored: RawIcsComponent | undefined, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }, eol: string): { uid: RawIcsProperty | null; recurrenceId: RawIcsComponent["items"][number] | null; desired: DesiredProps[]; attendees: RawIcsProperty[]; sequence: RawIcsProperty; keepRule: boolean; preserveExdate: boolean } {
-	const lines = generatedLines(row, resource, recurrenceId, userZone, extra);
+	let lines = generatedLines(row, resource, recurrenceId, userZone, extra);
+	// A floating event (no zone on the row) keeps its floating wall time when a stale body is merged; otherwise the
+	// generated UTC markers would change its meaning after a zone change.
+	const storedStart = stored ? firstRawProp(stored, "DTSTART") : undefined;
+	const storedStartValue = storedStart?.value.trim() ?? "";
+	if (!row.allDay && storedStart && !storedStart.params.TZID && !/Z$/i.test(storedStartValue) && !/^\d{8}$/.test(storedStartValue)) {
+		const zone = validTimeZone(userZone) ?? "UTC";
+		lines = lines.map((line) => {
+			if (/^DTSTART[;:]/i.test(line)) return `DTSTART:${floatingStamp(row.startsAt, zone)}`;
+			if (/^DTEND[;:]/i.test(line)) return `DTEND:${floatingStamp(row.endsAt, zone)}`;
+			return line;
+		});
+	}
 	const storedRule = !recurrenceId && stored ? firstRawProp(stored, "RRULE") : undefined;
 	const preserveExdate = !!storedRule && row.repeat === "none";
 	const keepRule = !!storedRule && (row.repeat === "none" || (row.repeat !== "custom" && storedRuleStillMatches(row, storedRule.value.trim().replace(/^RRULE:/i, ""), validTimeZone(row.timeZone) ?? userZone ?? "UTC")));

@@ -111,7 +111,7 @@ async function postHandler(request: Request, { params }: CalendarEventRouteParam
 		} catch { extra = {}; }
 	}
 	const pendingStatuses = parseInviteStatuses(event.extra);
-	pendingStatuses[recipientLower] = { state: "pending", revision, updatedAt: Date.now() };
+	pendingStatuses[recipientLower] = { state: "pending", sequence, revision, updatedAt: Date.now() };
 	extra.inviteStatus = pendingStatuses;
 	const statements: unknown[] = [
 		db.update(calendarEvents).set({ extra: JSON.stringify(extra) }).where(and(eq(calendarEvents.id, event.id), eq(calendarEvents.userId, user.id))),

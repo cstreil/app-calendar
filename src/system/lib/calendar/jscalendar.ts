@@ -3522,10 +3522,13 @@ function computeExtra(event: JscalendarEvent, existingExtra: string | null | und
 		else delete extra[extraKey];
 	}
 	for (const key of Object.keys(extra)) {
+		// inviteStatus is server-set outbox state: never dropped or overwritten by a client patch.
+		if (key === "inviteStatus") continue;
 		if (!mappedKeys.has(key) && !KNOWN_EVENT_PROPS.has(key) && !hasOwn(event, key)) delete extra[key];
 	}
 	for (const [key, value] of Object.entries(event)) {
-		if (DANGEROUS_KEYS.has(key) || KNOWN_EVENT_PROPS.has(key)) continue;
+		// inviteStatus is server-set outbox state: never dropped or overwritten by a client patch.
+		if (key === "inviteStatus" || DANGEROUS_KEYS.has(key) || KNOWN_EVENT_PROPS.has(key)) continue;
 		extra[key] = cloneJson(value);
 	}
 	return Object.keys(extra).length ? JSON.stringify(extra) : null;
@@ -3751,7 +3754,7 @@ export function applyCalendarEventPatch(input: CalendarEventInput, patch: Jscale
 		parsedPaths.push({ key, segments });
 		const top = segments[0];
 		const value = patch[key];
-		if (top === "virtualLocations" || top === "method" || top === "iCalendar") {
+		if (top === "virtualLocations" || top === "method" || top === "iCalendar" || top === "inviteStatus") {
 			invalid.push(top);
 			continue;
 		}

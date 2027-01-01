@@ -1041,13 +1041,14 @@ export async function planScheduling(input: SchedulingInput): Promise<Scheduling
 	};
 	const planId = encodeOutboxPlanId(payload);
 	if (rows.length) {
-		if (ready) {
+		if (ready && v2) {
 			// Newer rows supersede older pending rows (equal/higher sequence), content is stored once per change,
 			// then all rows insert in multi-row statements within 100 bound parameters.
-			statements.push(...outboxSupersedeStatements(db, rows, v2));
-			if (v2) statements.push(...outboxContentStatements(db, rows, now));
-			statements.push(...outboxInsertStatements(db, rows, now, v2));
+			statements.push(...outboxSupersedeStatements(db, rows, true));
+			statements.push(...outboxContentStatements(db, rows, now));
+			statements.push(...outboxInsertStatements(db, rows, now, true));
 		} else {
+			// Until migration 0004 is fully applied (including a failed 0004), keep plans in memory and deliver from there.
 			storeFallbackOutboxPlan(planId, rows);
 		}
 	}

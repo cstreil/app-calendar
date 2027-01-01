@@ -1,4 +1,5 @@
 import { dateFromZonedFields, normalizeTimeZone, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
+import { instantToLocalDateTime, jscalendarToRrule, localDateTimeToInstant, rruleToJscalendar } from "./jscalendar-rrule";
 import { DEFAULT_REPEAT_DAYS, normalizeCalendarRepeat, normalizeCalendarRepeatDays, parseCalendarRepeatDays, parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
 import type { CalendarRepeat } from "@mailflare/plugin-sdk/host/lib/calendar/types";
 
@@ -101,6 +102,24 @@ export function shiftCustomSeries(existing: { startsAt: Date; excludedOccurrence
 	const zone = normalizeTimeZone(timeZone);
 	if (!sameZonedDay(existing.startsAt, startsAt, zone)) return null;
 	return shiftSeriesTimes(existing, startsAt, timeZone);
+}
+
+/**
+ * Moves a custom rule's UNTIL with the series occurrences when their wall-clock time moves. COUNT stays unchanged
+ * (the occurrences are counted from the moved DTSTART); UNTIL is shifted by the same wall-clock delta, also across DST.
+ */
+export function shiftRruleUntil(rrule: string | null | undefined, shift: ((at: Date) => Date) | null | undefined, timeZone: string | null | undefined, allDay: boolean): string | null | undefined {
+	if (!rrule || !shift) return rrule;
+	const zone = normalizeTimeZone(timeZone);
+	const text = rrule.replace(/^RRULE:/i, "");
+	const rule = rruleToJscalendar(text, { eventZone: zone, allDay });
+	if (!rule || typeof rule.until !== "string") return rrule;
+	const at = localDateTimeToInstant(rule.until, zone);
+	if (!at) return rrule;
+	const moved = shift(at);
+	if (moved.getTime() === at.getTime()) return rrule;
+	const next = jscalendarToRrule({ ...rule, until: instantToLocalDateTime(moved, zone) }, { eventZone: zone, allDay });
+	return next ?? rrule;
 }
 
 /**

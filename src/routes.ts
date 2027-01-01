@@ -5,6 +5,7 @@ import * as r3 from "./routes/calendar/events/[eventId]/video/route";
 import * as r4 from "./routes/calendar/events/[eventId]/resend/route";
 import * as r5 from "./routes/calendar/feed/route";
 import * as r6 from "./routes/import/calendar/route";
+import * as r7 from "./routes/calendar/outbox/failures/route";
 
 /** Route handlers by the path they answer under /api, picked up by the build's generated app registry. */
 export default {
@@ -14,5 +15,6 @@ export default {
 	"calendar/events/[eventId]/video": r3,
 	"calendar/events/[eventId]/resend": r4,
 	"calendar/feed": r5,
+	"calendar/outbox/failures": r7,
 	"import/calendar": r6,
 };

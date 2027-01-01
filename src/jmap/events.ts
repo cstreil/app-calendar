@@ -13,6 +13,8 @@ import { calendarEventColumns, calendarEventUid, calendarRowsHash, calendarSchem
 import { calendarSequenceGuardStatements } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { isValidTimeZone, normalizeTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { applyCalendarEventPatch, calendarEventToJscalendar, createCalendarEventState, MAX_CALENDAR_EVENT_BYTES } from "../system/lib/calendar/jscalendar";
+import { decideCalendarBody } from "../dav/calendar-merge";
+import { occurrenceOverrideRow } from "../dav/calendar-store";
 import type { CalendarEventInput, CalendarEventRow as JscalendarRow, CalendarEventState, JscalendarEvent, JscalendarPatchObject } from "../system/lib/calendar/jscalendar";
 import { addDurationToInstant, cloneJson, formatUtcDateTime, hasOwn, isPlainObject, lowerAddress, parseDurationParts, parseUtcDateTime, safeJson, stripMailto, toDate } from "../system/lib/calendar/jscalendar-util";
 import { localDateTimeToInstant } from "../system/lib/calendar/jscalendar-rrule";
@@ -24,6 +26,58 @@ import type { SchedulingChange, SchedulingEventState, SchedulingOverride, Schedu
 /** Standard capability URIs of draft-ietf-jmap-calendars-36 sections 1.5.1 and 1.5.3. */
 export const CALENDARS_CAPABILITY = "urn:ietf:params:jmap:calendars";
 export const CALENDARS_PARSE_CAPABILITY = "urn:ietf:params:jmap:calendars:parse";
+/** Calendars area vendor capability: gates `inviteStatus` and `unconfirmed` in answers. */
+export const CALENDARS_VENDOR_CAPABILITY = "https://hyprflare.app/jmap/calendars";
+
+export function hasCalendarVendorCapability(ctx: { using?: readonly string[] }): boolean {
+	return ctx.using?.includes(CALENDARS_VENDOR_CAPABILITY) === true;
+}
+
+/** Maps the stored address-keyed invitation statuses to participant ids (the only keys clients see). */
+function participantInviteStatus(event: JscalendarEvent): Record<string, unknown> | undefined {
+	if (!isPlainObject(event.inviteStatus)) return undefined;
+	const participants = isPlainObject(event.participants) ? event.participants : {};
+	const byAddress = new Map<string, string>();
+	const imipParticipants: string[] = [];
+	let ownerId: string | undefined;
+	for (const [participantId, rawParticipant] of Object.entries(participants)) {
+		if (!isPlainObject(rawParticipant)) continue;
+		if (rawParticipant.isOwner === true && ownerId === undefined) ownerId = participantId;
+		for (const value of [rawParticipant.email, rawParticipant.calendarAddress]) {
+			if (typeof value !== "string" || !value) continue;
+			const address = lowerAddress(stripMailto(value));
+			if (!address) continue;
+			if (!byAddress.has(address)) byAddress.set(address, participantId);
+			if (address.endsWith("@imip.me.com") && !imipParticipants.includes(participantId)) imipParticipants.push(participantId);
+		}
+	}
+	const mapped: Record<string, unknown> = {};
+	for (const [rawKey, value] of Object.entries(event.inviteStatus)) {
+		if (value === null || value === undefined) continue;
+		const address = lowerAddress(stripMailto(rawKey));
+		let participantId = byAddress.get(address);
+		if (!participantId && address === "[masked]@imip.me.com") participantId = imipParticipants.find((id) => id === ownerId) ?? imipParticipants[0] ?? ownerId;
+		if (!participantId) continue;
+		const previous = mapped[participantId];
+		const previousUpdated = isPlainObject(previous) && typeof previous.updatedAt === "number" ? previous.updatedAt : -1;
+		const nextUpdated = isPlainObject(value) && typeof value.updatedAt === "number" ? value.updatedAt : -1;
+		if (previous !== undefined && nextUpdated < previousUpdated) continue;
+		mapped[participantId] = cloneJson(value);
+	}
+	return Object.keys(mapped).length ? mapped : undefined;
+}
+
+/** Adds vendor data only when the request's `using` names the calendars vendor capability. */
+function withCalendarVendorData(ctx: JmapAreaContext, event: JscalendarEvent): JscalendarEvent {
+	if (!hasCalendarVendorCapability(ctx)) {
+		delete event.inviteStatus;
+		return event;
+	}
+	const status = participantInviteStatus(event);
+	if (status) event.inviteStatus = status;
+	else delete event.inviteStatus;
+	return event;
+}
 
 export const CALENDAR_LIMITS = {
 	maxCalendarsPerEvent: 1,
@@ -151,7 +205,7 @@ export const isCalendarMaster = and(or(isNull(calendarEvents.davObjectId), eq(ca
 export type CalendarEventBundle = {
 	row: CalendarEventRow;
 	input: CalendarEventInput;
-	stored: { body: string | null; uid: string | null; name: string | null; size: number } | null;
+	stored: { body: string | null; uid: string | null; name: string | null; size: number; rowsHash: string | null } | null;
 };
 
 /** Loads one user's master rows by id, in chunks under D1's 100 bound parameters. */
@@ -181,7 +235,7 @@ export async function loadCalendarEventBundles(
 	const davByMaster = new Map<string, CalendarEventRow[]>();
 	const occByEvent = new Map<string, NonNullable<CalendarEventInput["occurrenceOverrides"]>>();
 	const respByEvent = new Map<string, NonNullable<CalendarEventInput["occurrenceResponses"]>>();
-	const storedById = new Map<string, { body: string | null; uid: string | null; name: string | null; size: number }>();
+	const storedById = new Map<string, { body: string | null; uid: string | null; name: string | null; size: number; rowsHash: string | null }>();
 	for (let offset = 0; offset < masterIds.length; offset += 80) {
 		const chunk = masterIds.slice(offset, offset + 80);
 		const [davRows, occRows, respRows, objectRows] = await Promise.all([
@@ -193,7 +247,7 @@ export async function loadCalendarEventBundles(
 			ctx.db.select().from(calendarEventOverrides).where(inArray(calendarEventOverrides.eventId, chunk)).orderBy(asc(calendarEventOverrides.occurrenceMs)),
 			ctx.db.select().from(calendarOccurrenceResponses).where(inArray(calendarOccurrenceResponses.eventId, chunk)),
 			ctx.db
-				.select({ id: davCalendarObjects.id, body: davCalendarObjects.body, uid: davCalendarObjects.uid, name: davCalendarObjects.name, size: davCalendarObjects.size })
+				.select({ id: davCalendarObjects.id, body: davCalendarObjects.body, uid: davCalendarObjects.uid, name: davCalendarObjects.name, size: davCalendarObjects.size, rowsHash: davCalendarObjects.rowsHash })
 				.from(davCalendarObjects)
 				.where(and(eq(davCalendarObjects.userId, ctx.userId), inArray(davCalendarObjects.id, chunk))),
 		]);
@@ -215,22 +269,34 @@ export async function loadCalendarEventBundles(
 			list.push(row as unknown as NonNullable<CalendarEventInput["occurrenceResponses"]>[number]);
 			respByEvent.set(row.eventId, list);
 		}
-		for (const row of objectRows) storedById.set(row.id, { body: row.body ?? null, uid: row.uid ?? null, name: row.name ?? null, size: Number(row.size ?? 0) });
+		for (const row of objectRows) storedById.set(row.id, { body: row.body ?? null, uid: row.uid ?? null, name: row.name ?? null, size: Number(row.size ?? 0), rowsHash: row.rowsHash ?? null });
 	}
 	for (const row of rows) {
 		const stored = storedById.get(row.id) ?? null;
+		const davOverrides = davByMaster.get(row.id) ?? [];
+		const occurrenceOverrides = occByEvent.get(row.id) ?? [];
+		const canonical = stored?.body !== null && stored?.body !== undefined
+			? await decideCalendarBody({
+				storedBody: stored.body,
+				storedRowsHash: stored.rowsHash,
+				master: row,
+				overrides: [...davOverrides, ...occurrenceOverrides.map((override) => occurrenceOverrideRow(row, override as never))],
+				userZone: context.accountTimeZone,
+				resource: { id: row.id, name: stored.name ?? `${row.id}.ics`, uid: stored.uid ?? calendarEventUid(row, stored.uid) },
+			})
+			: { body: null, source: "rows" as const };
 		byId.set(row.id, {
 			row,
-			stored,
+			stored: stored ? { ...stored, body: canonical.body } : null,
 			input: {
 				id: row.id,
 				userId: ctx.userId,
 				calendarId: calendarIdFor(ctx.userId),
 				master: row,
-				davOverrides: davByMaster.get(row.id) ?? [],
-				occurrenceOverrides: occByEvent.get(row.id) ?? [],
+				davOverrides,
+				occurrenceOverrides,
 				occurrenceResponses: respByEvent.get(row.id) ?? [],
-				storedBody: stored?.body ?? null,
+				storedBody: canonical.body,
 				storedUid: stored?.uid ?? null,
 				ownAddresses: context.ownAddresses,
 				accountTimeZone: context.accountTimeZone,
@@ -245,17 +311,17 @@ export function calendarEventFromBundle(
 	bundle: CalendarEventBundle,
 	options: { ownAddresses: string[]; accountTimeZone: string; includeICalendar?: boolean },
 ): JscalendarEvent {
-	return calendarEventToJscalendar(bundle.input, {
+	return withCalendarVendorData(ctx, calendarEventToJscalendar(bundle.input, {
 		calendarId: calendarIdFor(ctx.userId),
 		ownAddresses: options.ownAddresses,
 		accountTimeZone: options.accountTimeZone,
 		storedUid: bundle.stored?.uid ?? null,
 		includeICalendar: options.includeICalendar === true,
-	});
+	}));
 }
 
 function eventFromState(ctx: JmapAreaContext, state: CalendarEventState, options: { ownAddresses: string[]; accountTimeZone: string }): JscalendarEvent {
-	return calendarEventToJscalendar({
+	return withCalendarVendorData(ctx, calendarEventToJscalendar({
 		id: state.master.id,
 		userId: ctx.userId,
 		calendarId: calendarIdFor(ctx.userId),
@@ -272,7 +338,7 @@ function eventFromState(ctx: JmapAreaContext, state: CalendarEventState, options
 		ownAddresses: options.ownAddresses,
 		accountTimeZone: options.accountTimeZone,
 		storedUid: state.uid,
-	});
+	}));
 }
 
 function utcRangeOf(event: JscalendarEvent, queryZone: string): { utcStart: string; utcEnd: string } {
@@ -859,6 +925,7 @@ async function prepareCreate(
 	context: { ownAddresses: string[]; ownSet: ReadonlySet<string>; account: AccountInfo; now: Date },
 ): Promise<{ ok: true; candidate: CreateCandidate } | { ok: false; error: Record<string, unknown> }> {
 	if (!isPlainObject(rawInput)) return { ok: false, error: invalidProperties([], "A created CalendarEvent must be an object") };
+	if (hasOwn(rawInput, "inviteStatus")) return { ok: false, error: invalidProperties(["inviteStatus"], "inviteStatus is set by the server") };
 	const input = cloneJson(rawInput) as Record<string, unknown>;
 	for (const key of Object.keys(input)) {
 		if (input[key] === null || input[key] === undefined) delete input[key];
@@ -1475,7 +1542,7 @@ export async function calendarEventSet(ctx: JmapAreaContext, args: Record<string
 		if (!hasOwn(updated, id) && !hasOwn(notUpdated, id)) updated[id] = null;
 	}
 	const response: Record<string, unknown> = { accountId: ctx.accountId, oldState: stateBefore.state, newState: stateAfter.state };
-	if (unconfirmed.length) response.unconfirmed = unconfirmed;
+	if (unconfirmed.length && hasCalendarVendorCapability(ctx)) response.unconfirmed = unconfirmed;
 	if (Object.keys(created).length) response.created = created;
 	if (Object.keys(updated).length) response.updated = updated;
 	if (destroyed.length) response.destroyed = destroyed;

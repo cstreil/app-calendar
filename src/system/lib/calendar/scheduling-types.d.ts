@@ -184,6 +184,8 @@ export type SchedulingDeliveryResult = {
 export type SchedulingDeliveryOptions = {
 	/** Mailbox-scoped API key scope: null/undefined unrestricted; rows outside the list are never sent. */
 	allowedMailboxIds?: string[] | null;
+	/** Shared Worker invocation statement budget for built-in queue jobs. */
+	statementBudget?: { statements: number; maxStatements: number; deferred?: boolean };
 };
 
 export declare function planScheduling(input: SchedulingInput): Promise<SchedulingPlan | SchedulingRefusal>;

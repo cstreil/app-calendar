@@ -16,7 +16,7 @@ import type { CalendarEventRouteParams } from "./types";
 import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { normalizeReminderMinutes } from "@mailflare/plugin-sdk/host/lib/calendar/reminder-utils";
 import { normalizeRepeatInterval, normalizeRepeatWeek, normalizeRepeatWeekday, parseCalendarOccurrenceId, parseCalendarRepeatDays, parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
-import { CUSTOM_DAY_LOCKED, editedTimeZone, endLegacySeries, parseRepeatUntil, resolveRepeat, shiftCustomSeries, shiftSeriesTimes, shiftTimeOfDay } from "../../../../system/lib/calendar/repeat-fields";
+import { CUSTOM_DAY_LOCKED, editedTimeZone, endLegacySeries, parseRepeatUntil, resolveRepeat, shiftCustomSeries, shiftRruleUntil, shiftSeriesTimes, shiftTimeOfDay } from "../../../../system/lib/calendar/repeat-fields";
 import { limitRrule, rruleEndedBefore } from "@mailflare/plugin-sdk/host/lib/calendar/rrule";
 import { deleteOverridesFrom, deleteSeriesRows, shiftOverrides, splitSeriesRows } from "../../../../system/lib/calendar/series-rows";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
@@ -191,6 +191,7 @@ async function patchHandler(request: Request, { params }: CalendarEventRoutePara
 		const forkId = newId("evt");
 		const storedOverrides = await db.select().from(calendarEventOverrides).where(eq(calendarEventOverrides.eventId, existing.id));
 		const forkShift = shiftTimeOfDay(existing.startsAt, startsAt, timeZone);
+		if (input.repeatUntil === undefined && existing.repeatUntil && event.repeat !== "none" && event.repeat !== "custom") event.repeatUntil = forkShift(existing.repeatUntil);
 		const forkExcluded = parseExcludedOccurrences(existing.excludedOccurrences)
 			.filter((at) => at >= splitAt.getTime())
 			.map((at) => forkShift(new Date(at)).getTime());
@@ -247,6 +248,10 @@ async function patchHandler(request: Request, { params }: CalendarEventRoutePara
 			inviteErrors = delivered.failed.map((entry) => entry.recipient);
 		}
 		return NextResponse.json(inviteErrors.length ? { ok: true, inviteErrors: [...new Set(inviteErrors)] } : { ok: true });
+	}
+	if (shifted?.moved) {
+		if (event.repeat === "custom" && event.rrule) event.rrule = shiftRruleUntil(event.rrule, shifted.shift, timeZone, event.allDay) ?? event.rrule;
+		else if (event.repeat !== "none" && event.repeat !== "custom" && input.repeatUntil === undefined && existing.repeatUntil) event.repeatUntil = shifted.shift(existing.repeatUntil);
 	}
 	const storedOverrides = await db.select().from(calendarEventOverrides).where(eq(calendarEventOverrides.eventId, existing.id));
 	const organizerAfter = existing.organizer ?? (isInboundInvite || attendees.length === 0 || existing.davObjectId === existing.id ? null : input.from?.trim() ?? null);
