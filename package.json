@@ -28,7 +28,9 @@
 			"calendar_occurrence_responses",
 			"dav_calendar_objects",
 			"calendar_event_notifications",
-			"calendar_itip_outbox"
+			"calendar_itip_outbox",
+			"calendar_itip_outbox_content",
+			"calendar_invite_occurrence_messages"
 		],
 		"app": {
 			"href": "/calendar",

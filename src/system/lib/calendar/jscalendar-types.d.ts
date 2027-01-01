@@ -14,7 +14,7 @@ export type Duration = string;
 export type JscalendarId = string;
 export type IcalWeekday = "mo" | "tu" | "we" | "th" | "fr" | "sa" | "su";
 
-export type JscalendarNDay = { day: IcalWeekday; nthOfPeriod?: number };
+export type JscalendarNDay = { "@type"?: "NDay"; day: IcalWeekday; nthOfPeriod?: number };
 
 /** RecurrenceRule (jscal-bis section 3.3.3); `bySetPosition` is also accepted as `bySetPos` on input. */
 export type JscalendarRecurrenceRule = {
@@ -47,7 +47,7 @@ export type JscalendarParticipant = {
 	name?: string;
 	email?: string;
 	calendarAddress?: string;
-	kind?: "individual" | "group" | "resource" | "room" | "unknown";
+	kind?: string;
 	role?: "chair" | "required" | "optional" | "informational";
 	isOwner?: boolean;
 	participationStatus?: "needs-action" | "accepted" | "declined" | "tentative" | "delegated";
@@ -66,12 +66,18 @@ export type JscalendarTrigger =
 	| { "@type": "AbsoluteTrigger"; when: UTCDateTime; [key: string]: unknown }
 	| { "@type"?: string; [key: string]: unknown };
 
+export type JscalendarRelation = {
+	"@type"?: "Relation";
+	relation?: Record<string, boolean>;
+	[key: string]: unknown;
+};
+
 export type JscalendarAlert = {
 	"@type"?: "Alert";
 	action?: string;
 	trigger?: JscalendarTrigger;
 	acknowledged?: UTCDateTime;
-	relatedTo?: Record<string, boolean>;
+	relatedTo?: Record<string, JscalendarRelation>;
 	[key: string]: unknown;
 };
 
@@ -101,7 +107,7 @@ export type JscalendarLink = {
 	rel?: string;
 	cid?: string;
 	title?: string;
-	display?: string;
+	display?: Record<string, boolean>;
 	blobId?: string;
 	[key: string]: unknown;
 };
@@ -136,13 +142,14 @@ export type JscalendarEvent = {
 	privacy?: "public" | "private" | "secret";
 	organizerCalendarAddress?: string | null;
 	participants?: Record<string, JscalendarParticipant> | null;
+	relatedTo?: Record<string, JscalendarRelation> | null;
 	alerts?: Record<string, JscalendarAlert> | null;
 	locations?: Record<string, JscalendarLocation> | null;
 	mainLocationId?: string | null;
 	virtualLocations?: Record<string, JscalendarVirtualLocation> | null;
 	color?: string;
 	keywords?: Record<string, boolean>;
-	categories?: Record<string, boolean> | string[];
+	categories?: Record<string, boolean>;
 	links?: Record<string, JscalendarLink> | null;
 	freeBusyStatus?: "free" | "busy";
 	priority?: number;
@@ -155,17 +162,19 @@ export type JscalendarEvent = {
 /** A flat JMAP patch object: keys are JSON Pointer paths (with or without a leading slash), values are replacements; null removes. */
 export type JscalendarPatchObject = Record<string, unknown>;
 
-/** A value of the raw iCalendar model (draft-calext-jscalendar-icalendar section 5.1). */
+/** A value of the raw iCalendar model (draft-calext-jscalendar-icalendar section 5.1, jCal arrays per RFC 7265). */
 export type ICalProperty = {
+	"@type"?: "ICalProperty";
 	name: string;
-	params?: Record<string, string>;
-	value: string;
+	valueType?: string;
+	parameters?: Record<string, string | string[]>;
 };
 export type ICalComponent = {
 	"@type"?: "ICalComponent";
 	name: string;
-	properties?: ICalProperty[];
-	components?: ICalComponent[];
+	properties?: unknown[][];
+	components?: unknown[][];
+	convertedProperties?: Record<string, ICalProperty>;
 };
 
 /** The calendar_events row shape the converter reads; the nullable columns added for JMAP are optional so old databases work too. */

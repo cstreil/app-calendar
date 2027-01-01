@@ -44,9 +44,11 @@ const NAME_RE = /^[\p{L}\p{N}_@.:-][\p{L}\p{N}_@.:/-]*$/u;
 const ID_RE = /^[A-Za-z0-9_-]{1,255}$/;
 const COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|[A-Za-z]{1,32}|(?:rgb|rgba|hsl|hsla)\([^)]{1,80}\))$/;
 const LANGUAGE_RE = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
-const PARTICIPANT_KINDS = new Set(["individual", "group", "resource", "room", "unknown"]);
+const PARTICIPANT_KINDS = new Set(["individual", "group", "location", "resource"]);
 const PARTICIPANT_ROLES = new Set(["chair", "required", "optional", "informational"]);
 const PARTICIPATION_STATUSES = new Set(["needs-action", "accepted", "declined", "tentative", "delegated"]);
+const VENDOR_VALUE_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*:[^\s"\/~]{1,255}$/;
+const validEnumValue = (value: unknown, allowed: Set<string>): boolean => typeof value === "string" && (allowed.has(value) || VENDOR_VALUE_RE.test(value));
 const EVENT_STATUSES = new Set(["confirmed", "tentative", "cancelled"]);
 const PRIVACIES = new Set(["public", "private", "secret"]);
 
@@ -113,15 +115,17 @@ function validateParticipant(value: unknown, path: string, issues: ValidationIss
 	if (value.name !== undefined && !validText(value.name, 1000)) issues.push({ property: path, description: "name must be a string" });
 	if (value.email !== undefined && (typeof value.email !== "string" || !validText(value.email, 320) || !validMailAddress(value.email))) issues.push({ property: path, description: "invalid email" });
 	if (value.calendarAddress !== undefined && !validCalendarAddress(value.calendarAddress)) issues.push({ property: path, description: "invalid calendarAddress" });
-	if (value.kind !== undefined && (!isString(value.kind) || !PARTICIPANT_KINDS.has(value.kind))) issues.push({ property: path, description: "invalid kind" });
-	if (value.role !== undefined && (!isString(value.role) || !PARTICIPANT_ROLES.has(value.role))) issues.push({ property: path, description: "invalid role" });
-	if (value.participationStatus !== undefined && (!isString(value.participationStatus) || !PARTICIPATION_STATUSES.has(value.participationStatus))) issues.push({ property: path, description: "invalid participationStatus" });
+	if (value.kind !== undefined && !validEnumValue(value.kind, PARTICIPANT_KINDS)) issues.push({ property: path, description: "invalid kind" });
+	if (value.role !== undefined && !validEnumValue(value.role, PARTICIPANT_ROLES)) issues.push({ property: path, description: "invalid role" });
+	if (value.participationStatus !== undefined && !validEnumValue(value.participationStatus, PARTICIPATION_STATUSES)) issues.push({ property: path, description: "invalid participationStatus" });
 	if (value.isOwner !== undefined && typeof value.isOwner !== "boolean") issues.push({ property: path, description: "isOwner must be boolean" });
 	if (value.expectReply !== undefined && typeof value.expectReply !== "boolean") issues.push({ property: path, description: "expectReply must be boolean" });
-	if (value.sentBy !== undefined && !validUri(value.sentBy)) issues.push({ property: path, description: "invalid sentBy" });
+	if (value.sentBy !== undefined && (!isString(value.sentBy) || !validMailAddress(value.sentBy))) issues.push({ property: path, description: "invalid sentBy" });
+	const needsAddress = value.kind !== undefined || value.role !== undefined || value.participationStatus !== undefined || value.isOwner !== undefined || value.expectReply !== undefined || value.sentBy !== undefined || value.delegatedTo !== undefined || value.delegatedFrom !== undefined || value.memberOf !== undefined;
+	if (needsAddress && value.calendarAddress === undefined) issues.push({ property: path, description: "participant properties require calendarAddress" });
 	for (const key of ["delegatedTo", "delegatedFrom", "memberOf"] as const) {
 		const map = value[key];
-		if (map !== undefined && !(isPlainObject(map) && Object.entries(map).every(([entry, flag]) => entry.length > 0 && entry.length <= 1024 && flag === true))) issues.push({ property: path, description: `invalid ${key}` });
+		if (map !== undefined && !(isPlainObject(map) && Object.entries(map).every(([entry, flag]) => entry.length > 0 && entry.length <= 1024 && validUri(entry) && flag === true))) issues.push({ property: path, description: `invalid ${key}` });
 	}
 	if (value.scheduleSequence !== undefined && !isNonNegativeInt(value.scheduleSequence)) issues.push({ property: path, description: "invalid scheduleSequence" });
 	if (value.scheduleUpdated !== undefined && !parseUtcDateTime(value.scheduleUpdated)) issues.push({ property: path, description: "invalid scheduleUpdated" });
@@ -144,6 +148,37 @@ function validateParticipants(value: unknown, issues: ValidationIssue[]): void {
 	}
 }
 
+function validateRelatedTo(value: unknown, path: string, issues: ValidationIssue[], keyPattern: RegExp): void {
+	if (!isPlainObject(value)) {
+		issues.push({ property: path, description: "relatedTo must be an object" });
+		return;
+	}
+	const entries = Object.entries(value);
+	if (entries.length > 500) issues.push({ property: path, description: "too many relatedTo entries" });
+	for (const [key, relation] of entries) {
+		if (!key || key.length > 1024 || CONTROL_RE.test(key) || !keyPattern.test(key)) {
+			issues.push({ property: path, description: "invalid relatedTo key" });
+			continue;
+		}
+		if (!isPlainObject(relation)) {
+			issues.push({ property: path, description: "relatedTo values must be Relation objects" });
+			continue;
+		}
+		if (relation["@type"] !== undefined && relation["@type"] !== "Relation") issues.push({ property: path, description: "invalid Relation @type" });
+		if (relation.relation !== undefined) {
+			if (!isPlainObject(relation.relation) || Object.keys(relation.relation).length > 64) issues.push({ property: path, description: "invalid Relation relation" });
+			else for (const [type, flag] of Object.entries(relation.relation)) {
+				if (!type || type.length > 255 || CONTROL_RE.test(type) || flag !== true) {
+					issues.push({ property: path, description: "invalid Relation relation entry" });
+					break;
+				}
+			}
+		}
+		const extra = Object.keys(relation).filter((key) => key !== "@type" && key !== "relation");
+		if (extra.length) issues.push({ property: path, description: "invalid Relation property" });
+	}
+}
+
 function validateAlerts(value: unknown, issues: ValidationIssue[]): void {
 	if (!isPlainObject(value)) {
 		issues.push({ property: "alerts", description: "alerts must be an object" });
@@ -161,21 +196,20 @@ function validateAlerts(value: unknown, issues: ValidationIssue[]): void {
 			continue;
 		}
 		if (alert["@type"] !== undefined && alert["@type"] !== "Alert") issues.push({ property: "alerts", description: "invalid @type" });
-		if (alert.action !== undefined && (!isString(alert.action) || alert.action.length > 64 || CONTROL_RE.test(alert.action))) issues.push({ property: "alerts", description: "invalid action" });
+		if (alert.action !== undefined && !(alert.action === "display" || alert.action === "email" || (typeof alert.action === "string" && VENDOR_VALUE_RE.test(alert.action)))) issues.push({ property: "alerts", description: "invalid action" });
 		if (alert.acknowledged !== undefined && !parseUtcDateTime(alert.acknowledged)) issues.push({ property: "alerts", description: "invalid acknowledged" });
-		if (alert.relatedTo !== undefined && !(isPlainObject(alert.relatedTo) && Object.entries(alert.relatedTo).every(([entry, flag]) => ID_RE.test(entry) && flag === true))) issues.push({ property: "alerts", description: "invalid relatedTo" });
-		if (alert.trigger !== undefined) {
-			if (!isPlainObject(alert.trigger)) issues.push({ property: "alerts", description: "invalid trigger" });
-			else {
-				const trigger = alert.trigger;
-				if (Object.keys(trigger).length > 32) issues.push({ property: "alerts", description: "too many trigger properties" });
-				if (trigger["@type"] === "OffsetTrigger") {
-					if (parseDurationParts(trigger.offset) === null) issues.push({ property: "alerts", description: "invalid offset" });
-					if (trigger.relativeTo !== undefined && trigger.relativeTo !== "start" && trigger.relativeTo !== "end") issues.push({ property: "alerts", description: "invalid relativeTo" });
-				} else if (trigger["@type"] === "AbsoluteTrigger") {
-					if (!parseUtcDateTime(trigger.when)) issues.push({ property: "alerts", description: "invalid when" });
-				} else if (trigger["@type"] !== undefined && typeof trigger["@type"] !== "string") issues.push({ property: "alerts", description: "invalid trigger type" });
-			}
+		if (alert.relatedTo !== undefined) validateRelatedTo(alert.relatedTo, "alerts", issues, ID_RE);
+		if (alert.trigger === undefined) issues.push({ property: "alerts", description: "trigger is mandatory" });
+		else if (!isPlainObject(alert.trigger)) issues.push({ property: "alerts", description: "invalid trigger" });
+		else {
+			const trigger = alert.trigger;
+			if (Object.keys(trigger).length > 32) issues.push({ property: "alerts", description: "too many trigger properties" });
+			if (trigger["@type"] === "OffsetTrigger") {
+				if (parseDurationParts(trigger.offset) === null) issues.push({ property: "alerts", description: "invalid offset" });
+				if (trigger.relativeTo !== undefined && trigger.relativeTo !== "start" && trigger.relativeTo !== "end") issues.push({ property: "alerts", description: "invalid relativeTo" });
+			} else if (trigger["@type"] === "AbsoluteTrigger") {
+				if (!parseUtcDateTime(trigger.when)) issues.push({ property: "alerts", description: "invalid when" });
+			} else if (trigger["@type"] !== undefined && typeof trigger["@type"] !== "string") issues.push({ property: "alerts", description: "invalid trigger type" });
 		}
 	}
 }
@@ -224,6 +258,12 @@ function validateLinks(value: unknown, issues: ValidationIssue[]): void {
 		if (link.rel !== undefined && !validText(link.rel, 255)) issues.push({ property: "links", description: "invalid rel" });
 		if (link.cid !== undefined && !validText(link.cid, 1024)) issues.push({ property: "links", description: "invalid cid" });
 		if (link.title !== undefined && !validText(link.title, 1024)) issues.push({ property: "links", description: "invalid link title" });
+		if (link.display !== undefined) {
+			const validDisplay = isPlainObject(link.display) && Object.keys(link.display).length <= 32
+				&& Object.entries(link.display).every(([key, flag]) => (["badge", "graphic", "fullsize", "thumbnail"].includes(key) || VENDOR_VALUE_RE.test(key)) && flag === true);
+			if (!validDisplay) issues.push({ property: "links", description: "invalid display" });
+			if (link.rel !== "icon") issues.push({ property: "links", description: "display requires rel icon" });
+		}
 	}
 }
 
@@ -254,14 +294,20 @@ function validateRecurrenceRule(rule: unknown, issues: ValidationIssue[]): void 
 	if (rule.byDay !== undefined) {
 		if (!Array.isArray(rule.byDay) || !rule.byDay.length || rule.byDay.length > 366) issues.push({ property: "recurrenceRule", description: "invalid byDay" });
 		else for (const day of rule.byDay) {
-			if (!isPlainObject(day) || !["mo", "tu", "we", "th", "fr", "sa", "su"].includes(String(day.day)) || (day.nthOfPeriod !== undefined && (typeof day.nthOfPeriod !== "number" || !Number.isInteger(day.nthOfPeriod) || day.nthOfPeriod === 0 || Math.abs(day.nthOfPeriod) > 366))) {
+			if (!isPlainObject(day) || (day["@type"] !== undefined && day["@type"] !== "NDay") || !["mo", "tu", "we", "th", "fr", "sa", "su"].includes(String(day.day)) || (day.nthOfPeriod !== undefined && (typeof day.nthOfPeriod !== "number" || !Number.isInteger(day.nthOfPeriod) || day.nthOfPeriod === 0 || Math.abs(day.nthOfPeriod) > 366))) {
 				issues.push({ property: "recurrenceRule", description: "invalid byDay item" });
 				break;
 			}
 		}
 	}
+	if (rule.byMonth !== undefined) {
+		const months = rule.byMonth;
+		if (!Array.isArray(months) || !months.length || months.length > 366 || months.some((item) => typeof item !== "string" || !/^\d{1,2}L?$/.test(item) || Number(item.replace(/L$/, "")) < 1 || Number(item.replace(/L$/, "")) > 13)) {
+			issues.push({ property: "recurrenceRule", description: "invalid byMonth" });
+		}
+	}
 	const intLists: [string, number, number, boolean][] = [
-		["byMonthDay", -31, 31, true], ["byMonth", 1, 12, false], ["byYearDay", -366, 366, true], ["byWeekNo", -53, 53, true],
+		["byMonthDay", -31, 31, true], ["byYearDay", -366, 366, true], ["byWeekNo", -53, 53, true],
 		["byHour", 0, 23, false], ["byMinute", 0, 59, false], ["bySecond", 0, 60, false], ["bySetPosition", -366, 366, true], ["bySetPos", -366, 366, true],
 	];
 	for (const [key, min, max, nonZero] of intLists) {
@@ -271,13 +317,7 @@ function validateRecurrenceRule(rule: unknown, issues: ValidationIssue[]): void 
 			issues.push({ property: "recurrenceRule", description: `invalid ${key}` });
 			continue;
 		}
-		const bad = value.some((item) => {
-			if (key === "byMonth" && typeof item === "string" && /^\d{1,2}$/.test(item)) {
-				const number = Number(item);
-				return number < min || number > max;
-			}
-			return typeof item !== "number" || !Number.isInteger(item) || item < min || item > max || (nonZero && item === 0);
-		});
+		const bad = value.some((item) => typeof item !== "number" || !Number.isInteger(item) || item < min || item > max || (nonZero && item === 0));
 		if (bad) issues.push({ property: "recurrenceRule", description: `invalid ${key}` });
 	}
 }
@@ -446,6 +486,7 @@ export function validateJscalendarEvent(event: unknown, options: JscalendarValid
 	if (event.privacy !== undefined && !PRIVACIES.has(String(event.privacy))) fail("privacy", "invalid privacy");
 	if (event.organizerCalendarAddress !== undefined && event.organizerCalendarAddress !== null && !validCalendarAddress(event.organizerCalendarAddress)) fail("organizerCalendarAddress", "invalid organizerCalendarAddress");
 	if (event.participants !== undefined && event.participants !== null) validateParticipants(event.participants, issues);
+	if (event.relatedTo !== undefined && event.relatedTo !== null) validateRelatedTo(event.relatedTo, "relatedTo", issues, /^[^\s\u0000-\u001f\u007f]+$/);
 	if (event.organizerCalendarAddress && event.organizerCalendarAddress !== null) {
 		const participants = isPlainObject(event.participants) ? Object.values(event.participants) : [];
 		if (!participants.some((participant) => isPlainObject(participant) && typeof participant.calendarAddress === "string" && participant.calendarAddress)) {
@@ -468,8 +509,8 @@ export function validateJscalendarEvent(event: unknown, options: JscalendarValid
 		if (!isPlainObject(event.keywords) || Object.keys(event.keywords).length > 500 || Object.entries(event.keywords).some(([key, flag]) => !key || key.length > 255 || flag !== true)) fail("keywords", "invalid keywords");
 	}
 	if (event.categories !== undefined) {
-		const valid = (isPlainObject(event.categories) && Object.entries(event.categories).every(([key, flag]) => key.length > 0 && key.length <= 255 && flag === true))
-			|| (Array.isArray(event.categories) && event.categories.length <= 500 && event.categories.every((item) => validText(item, 255)));
+		const valid = isPlainObject(event.categories) && Object.keys(event.categories).length <= 500
+			&& Object.entries(event.categories).every(([key, flag]) => validUri(key) && flag === true);
 		if (!valid) fail("categories", "invalid categories");
 	}
 	if (event.links !== undefined && event.links !== null) validateLinks(event.links, issues);

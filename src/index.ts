@@ -24,6 +24,7 @@ export default definePlugin({
 		tools: async () => (await import("./tools")).calendarTools,
 		"app.badge": async (ctx) => (await import("./system/lib/calendar/badge")).waitingInvitationCount(ctx),
 		"dav.areas": [{ area: "calendars", load: async () => (await import("./dav/area")).default }],
+		"jmap.areas": [{ area: "calendars", load: async () => (await import("./jmap/area")).default }],
 		// What other apps (Booking) may ask of Calendar.
 		services: {
 			"calendar.v1": {
@@ -36,9 +37,25 @@ export default definePlugin({
 		"app.jobs": [
 			{ id: "calendar-reminders", name: "Calendar reminders", schedule: "frequent", run: async ({ env, now }) => (await import("./system/lib/calendar/reminders")).runCalendarReminders(env as CloudflareEnv, now) },
 			{ id: "calendar-uid-backfill", name: "Calendar UID backfill", schedule: "spaced", run: async ({ env, now }) => (await import("./system/lib/calendar/uid")).backfillCalendarUids(env as CloudflareEnv, { now }) },
+			{ id: "calendar-itip-outbox", name: "Calendar scheduling outbox", schedule: "frequent", run: async ({ env, now }) => (await import("./system/lib/calendar/outbox")).deliverPendingOutbox(env as CloudflareEnv, now) },
 		],
 		"account.events": [
 			{ id: "calendar-transfer", event: "user.transferred", handler: async ({ env, userId, toUserId }) => (await import("@mailflare/plugin-sdk/host/lib/accounts/app-cleanup")).transferCalendarData(env as CloudflareEnv, userId, toUserId!) },
 		],
+	},
+	hooks: {
+		"queue:job": {
+			handler: async ({ job, payload, env }) => {
+				if (job !== "calendar-itip-outbox" || !env) return;
+				const data = payload && typeof payload === "object" ? payload as { allowedMailboxIds?: unknown } : {};
+				let allowedMailboxIds: string[] | null = null;
+				if (Array.isArray(data.allowedMailboxIds)) {
+					if (!data.allowedMailboxIds.every((entry) => typeof entry === "string")) return;
+					allowedMailboxIds = data.allowedMailboxIds as string[];
+				}
+				const { deliverPendingOutbox } = await import("./system/lib/calendar/outbox");
+				await deliverPendingOutbox(env as CloudflareEnv, new Date(), allowedMailboxIds ? { allowedMailboxIds } : {});
+			},
+		},
 	},
 });

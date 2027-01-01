@@ -4,6 +4,8 @@ import { createCalendarInvitation } from "@mailflare/plugin-sdk/host/lib/calenda
 /** One side of a "this and following" split announcement: the stored row values the ICS is built from. */
 export type SplitAnnouncementSide = {
 	uid: string;
+	/** Write the stored UID verbatim (web route imported/CalDAV revisions); default keeps the legacy append. */
+	exactUid?: boolean;
 	allDay?: boolean;
 	timeZone?: string | null;
 	title: string;
@@ -41,7 +43,7 @@ export type SplitAnnouncementSide = {
 export function buildSplitAnnouncement(args: { original: SplitAnnouncementSide; fork: SplitAnnouncementSide; organizer: string; attendees: string[] }): { truncationFile: ArrayBuffer; forkFile: ArrayBuffer } {
 	const fileFor = (side: SplitAnnouncementSide) => createCalendarInvitation({
 		title: side.title, description: side.description, location: side.location,
-		startsAt: side.startsAt, endsAt: side.endsAt, uid: side.uid, allDay: side.allDay, timeZone: side.timeZone,
+		startsAt: side.startsAt, endsAt: side.endsAt, uid: side.uid, exactUid: side.exactUid === true, allDay: side.allDay, timeZone: side.timeZone,
 		organizer: args.organizer, attendees: args.attendees, sequence: side.sequence,
 		reminderMinutes: side.reminderMinutes,
 		repeat: side.repeat, rrule: side.rrule, repeatDays: side.repeatDays, repeatAnchorDay: side.repeatAnchorDay,

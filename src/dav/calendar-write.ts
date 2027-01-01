@@ -1,6 +1,6 @@
 import { and, eq, ne, or, sql } from "drizzle-orm";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { calendarEvents, davCalendarObjects, davChanges } from "@mailflare/plugin-sdk/host/db/schema";
+import { calendarEvents, calendarEventOverrides, davCalendarObjects, davChanges } from "@mailflare/plugin-sdk/host/db/schema";
 import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { isConsistentRepeat } from "../system/lib/calendar/repeat-fields";
 import { OFF_CALENDAR_RESPONSES } from "@mailflare/plugin-sdk/host/lib/calendar/response-status";
@@ -57,11 +57,11 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 
 	const { env, userId } = ctx;
 	const cid = calendarCollectionId(userId);
-	const atName = await findCalendarByName(env, userId, name);
+	const atName = await findCalendarByName(env, userId, name, request);
 	const atNameSeq = atName ? (await etagSeqs(env, cid, [atName.id])).get(atName.id) : undefined;
 	const refused = failedPrecondition(request, atName ? etagFromSeq(atNameSeq, atName.master.updatedAt) : null);
 	if (refused) return refused;
-	const other = await findUidConflict(env, userId, parsed.uid, atName?.id ?? null);
+	const other = await findUidConflict(env, userId, parsed.uid, atName?.id ?? null, request);
 	const hidden = !!other && !!other.master.responseStatus && (OFF_CALENDAR_RESPONSES as readonly string[]).includes(other.master.responseStatus);
 	if (other && !hidden) return conflict(collectionPath("calendars", userId) + other.name);
 	// A resource keeps its UID (RFC 4791 5.3.2.1): the one at this name is refused a different one, with its own href.
@@ -134,6 +134,8 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 	const objectValues = { uid: parsed.uid, name, body, rowsHash: hash, size, updatedAt: now };
 	const statements: unknown[] = existing ? staleGuard(db, calendarEvents, cid, id, userId, { seq: seq ?? null, updatedAt: existing.master.updatedAt }) : [];
 	if (old?.davObjectId === id) statements.push(db.delete(calendarEvents).where(and(eq(calendarEvents.userId, userId), eq(calendarEvents.davObjectId, id), ne(calendarEvents.id, id))));
+	// A PUT replaces the whole resource: old occurrence overrides (from JMAP/mail/web) must not survive beside the new VEVENTs.
+	statements.push(db.delete(calendarEventOverrides).where(eq(calendarEventOverrides.eventId, id)));
 	const writeTable = calendarEventsWriteTable(ready);
 	statements.push(existing ? db.update(calendarEvents).set(masterColumns).where(and(eq(calendarEvents.id, id), eq(calendarEvents.userId, userId))) : db.insert(writeTable).values({ ...masterColumns, id, userId, color, createdAt: now } as typeof calendarEvents.$inferInsert));
 	for (let i = 0; i < overrideRows.length; i += ROWS_PER_INSERT) statements.push(db.insert(writeTable).values(overrideRows.slice(i, i + ROWS_PER_INSERT) as (typeof calendarEvents.$inferInsert)[]));
@@ -147,7 +149,7 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 	} catch (error) {
 		// Two writes raced for the same name or UID; a UID conflict answers 403 no-uid-conflict referencing the winner.
 		if (isUniqueConstraintError(error)) {
-			const raced = await findUidConflict(env, userId, parsed.uid, atName?.id ?? null);
+			const raced = await findUidConflict(env, userId, parsed.uid, atName?.id ?? null, request);
 			if (raced) return conflict(collectionPath("calendars", userId) + raced.name);
 			return text(412, "Precondition failed");
 		}
@@ -162,7 +164,7 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 /** DELETE of one calendar resource: the master row and its override rows in one statement, guarded like a PUT (the stored body goes with the master by cascade). */
 export async function deleteCalendarResource(ctx: DavContext, name: string, request: Request): Promise<Response> {
 	const cid = calendarCollectionId(ctx.userId);
-	const existing = await findCalendarByName(ctx.env, ctx.userId, name);
+	const existing = await findCalendarByName(ctx.env, ctx.userId, name, request);
 	const seq = existing ? (await etagSeqs(ctx.env, cid, [existing.id])).get(existing.id) : undefined;
 	const refused = failedPrecondition(request, existing ? etagFromSeq(seq, existing.master.updatedAt) : null);
 	if (refused) return refused;

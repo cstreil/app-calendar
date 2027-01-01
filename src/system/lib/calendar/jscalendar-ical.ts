@@ -275,19 +275,17 @@ export function insertRawChild(component: RawIcsComponent, child: RawIcsComponen
 
 /** The raw response representation of the unknown parts of a calendar body (only built when requested). */
 export function toIcalComponent(component: RawIcsComponent, skip?: (property: RawIcsProperty) => boolean): ICalComponent {
-	const properties: ICalProperty[] = [];
-	const components: ICalComponent[] = [];
+	const properties: unknown[][] = [];
+	const components: unknown[][] = [];
 	for (const item of component.items) {
 		if (isRawProp(item)) {
 			if (skip?.(item)) continue;
-			const property: ICalProperty = { name: item.name, value: item.value };
-			if (Object.keys(item.params).length) property.params = { ...item.params };
-			properties.push(property);
+			properties.push(rawPropToJCal(item));
 		} else if (isRawComponent(item)) {
-			components.push(toIcalComponent(item));
+			components.push(toIcalComponent(item) as unknown as unknown[]);
 		}
 	}
-	const result: ICalComponent = { "@type": "ICalComponent", name: component.name };
+	const result: ICalComponent = { "@type": "ICalComponent", name: component.name.toLowerCase() };
 	if (properties.length) result.properties = properties;
 	if (components.length) result.components = components;
 	return result;
@@ -323,4 +321,147 @@ export function splitTextList(value: string): string[] {
 
 export function isRawLine(value: unknown): value is RawIcsLine {
 	return !!value && typeof value === "object" && typeof (value as RawIcsLine).raw === "string";
+}
+
+/** Splits a property head on `;` outside double quotes, preserving each raw parameter token. */
+function splitRawHead(head: string): string[] {
+	const segments: string[] = [];
+	let quoted = false;
+	let start = 0;
+	for (let index = 0; index < head.length; index++) {
+		const char = head[index];
+		if (char === "\"") quoted = !quoted;
+		else if (char === ";" && !quoted) {
+			segments.push(head.slice(start, index));
+			start = index + 1;
+		}
+	}
+	segments.push(head.slice(start));
+	return segments;
+}
+
+function rawColonIndex(text: string): number {
+	let quoted = false;
+	for (let index = 0; index < text.length; index++) {
+		const char = text[index];
+		if (char === "\"") quoted = !quoted;
+		else if (char === ":" && !quoted) return index;
+	}
+	return -1;
+}
+
+/**
+ * Edits a property in place: values passed in `params` are already formatted parameter values
+ * (`null` removes the parameter, `undefined` leaves it alone). Unchanged parameter tokens and
+ * their quoting/order stay byte for byte; only the edited line is refolded.
+ */
+export function editRawProp(prop: RawIcsProperty, changes: { params?: Record<string, string | null | undefined>; value?: string }, fallbackEol = "\r\n"): RawIcsProperty {
+	const colon = rawColonIndex(prop.text);
+	if (colon < 1) return prop;
+	const segments = splitRawHead(prop.text.slice(0, colon));
+	let value = changes.value !== undefined ? changes.value : prop.text.slice(colon + 1);
+	let changed = changes.value !== undefined && changes.value !== prop.value;
+	const nameRaw = segments[0];
+	const parameterSegments = segments.slice(1);
+	const nextSegments: string[] = [];
+	const handled = new Set<string>();
+	for (const segment of parameterSegments) {
+		const eq = segment.indexOf("=");
+		if (eq < 1) {
+			nextSegments.push(segment);
+			continue;
+		}
+		const keyRaw = segment.slice(0, eq);
+		const key = keyRaw.trim().toUpperCase();
+		if (!changes.params || !Object.prototype.hasOwnProperty.call(changes.params, key)) {
+			nextSegments.push(segment);
+			continue;
+		}
+		handled.add(key);
+		const replacement = changes.params[key];
+		if (replacement === undefined) {
+			nextSegments.push(segment);
+			continue;
+		}
+		if (replacement === null) {
+			changed = true;
+			continue;
+		}
+		const next = `${keyRaw}=${replacement}`;
+		if (next !== segment) changed = true;
+		nextSegments.push(next);
+	}
+	if (changes.params) {
+		for (const [key, replacement] of Object.entries(changes.params)) {
+			const upper = key.toUpperCase();
+			if (handled.has(upper) || replacement === undefined || replacement === null) continue;
+			nextSegments.push(`${upper}=${replacement}`);
+			changed = true;
+		}
+	}
+	if (!changed) return prop;
+	const text = `${nameRaw}${nextSegments.map((segment) => `;${segment}`).join("")}:${value}`;
+	return rawPropFromText(text, prop.eol || fallbackEol);
+}
+
+export function cloneRawItem(item: RawItem): RawItem {
+	if (isRawComponent(item)) {
+		return { name: item.name, begin: { ...item.begin }, end: { ...item.end }, items: item.items.map(cloneRawItem) };
+	}
+	if (isRawProp(item)) return { ...item, params: { ...item.params } };
+	return { ...item };
+}
+
+export function cloneRawComponent(component: RawIcsComponent): RawIcsComponent {
+	return { name: component.name, begin: { ...component.begin }, end: { ...component.end }, items: component.items.map(cloneRawItem) };
+}
+
+const URI_VALUE_TYPES: Record<string, string> = {
+	ATTACH: "uri", URL: "uri", LINK: "uri", IMAGE: "uri", CONFERENCE: "uri", SOURCE: "uri",
+};
+
+export function rawPropValueType(prop: RawIcsProperty): string {
+	const explicit = (prop.params.VALUE ?? "").trim().toLowerCase();
+	if (explicit) return explicit;
+	if (prop.name.startsWith("X-")) return "unknown";
+	return URI_VALUE_TYPES[prop.name] ?? "text";
+}
+
+export function rawPropParameters(prop: RawIcsProperty): Record<string, string> {
+	const params: Record<string, string> = {};
+	for (const [key, value] of Object.entries(prop.params)) {
+		if (key === "VALUE") continue;
+		params[key.toLowerCase()] = value;
+	}
+	return params;
+}
+
+/** One iCalendar property in jCal array form (RFC 7265 section 3.4). */
+export function rawPropToJCal(prop: RawIcsProperty): unknown[] {
+	return [prop.name.toLowerCase(), rawPropParameters(prop), rawPropValueType(prop), prop.value];
+}
+
+/** One iCalendar component in jCal array form (RFC 7265 section 3.3). */
+export function rawComponentToJCal(component: RawIcsComponent): unknown[] {
+	const properties: unknown[][] = [];
+	const components: unknown[][] = [];
+	for (const item of component.items) {
+		if (isRawProp(item)) properties.push(rawPropToJCal(item));
+		else if (isRawComponent(item)) components.push(rawComponentToJCal(item));
+	}
+	return [component.name.toLowerCase(), properties, components];
+}
+
+/** An ICalProperty object of draft-ietf-calext-jscalendar-icalendar section 5.1. */
+export function icalPropertyObject(prop: RawIcsProperty, options: { parameters?: boolean; valueType?: boolean; name?: string } = {}): {
+	"@type": "ICalProperty"; name: string; valueType?: string; parameters?: Record<string, string>;
+} {
+	const result: { "@type": "ICalProperty"; name: string; valueType?: string; parameters?: Record<string, string> } = {
+		"@type": "ICalProperty",
+		name: options.name ?? prop.name.toLowerCase(),
+	};
+	const parameters = rawPropParameters(prop);
+	if (options.parameters && Object.keys(parameters).length) result.parameters = parameters;
+	if (options.valueType) result.valueType = rawPropValueType(prop);
+	return result;
 }

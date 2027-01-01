@@ -73,12 +73,14 @@ export async function importCalendarGroups(db: AppDatabase, input: CalendarImpor
 		for (const { id } of found) existing.add(id);
 	}
 	const existingUids = new Set<string>();
-	if (ready) {
-		const uids = [...new Set(planned.map(({ group }) => group.uid).filter(Boolean))];
-		for (const part of chunk(uids, SELECT_CHUNK)) {
+	const uids = [...new Set(planned.map(({ group }) => group.uid).filter(Boolean))];
+	for (const part of chunk(uids, SELECT_CHUNK)) {
+		if (ready) {
 			const found = await db.select({ uid: calendarEvents.uid }).from(calendarEvents).where(and(eq(calendarEvents.userId, input.userId), inArray(calendarEvents.uid, part)));
 			for (const row of found as { uid?: string | null }[]) if (row.uid) existingUids.add(row.uid);
 		}
+		const objects = await db.select({ uid: davCalendarObjects.uid }).from(davCalendarObjects).where(and(eq(davCalendarObjects.userId, input.userId), inArray(davCalendarObjects.uid, part)));
+		for (const row of objects) if (row.uid) existingUids.add(row.uid);
 	}
 	const plan = planCalendarImportRows(planned, existing, input.userId, input.color, existingUids);
 	// Fill organizer/participants from the raw VEVENT where we can, on the series base row only.

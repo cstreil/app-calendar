@@ -33,6 +33,9 @@ export async function runCalendarReminders(env: CloudflareEnv, now: Date): Promi
 			.where(and(
 				gt(calendarEvents.id, after),
 				isNotNull(calendarEvents.reminderMinutes),
+				// Override rows are not separate events; their parent series expands them below.
+				isNull(calendarEvents.recurrenceId),
+				or(isNull(calendarEvents.davObjectId), eq(calendarEvents.davObjectId, calendarEvents.id)),
 				lte(calendarEvents.startsAt, horizon),
 				or(ne(calendarEvents.repeat, "none"), gt(calendarEvents.startsAt, new Date(now.getTime() - REMINDER_GRACE_MS))),
 				or(isNull(calendarEvents.repeatUntil), gt(calendarEvents.repeatUntil, new Date(now.getTime() - REMINDER_GRACE_MS))),
@@ -43,14 +46,28 @@ export async function runCalendarReminders(env: CloudflareEnv, now: Date): Promi
 		let cursor = "";
 		for (let pageNumber = 1; ; pageNumber++) {
 			const rows = await page(cursor);
-			// Moved/extra occurrences remind at their override time: IN queries in D1-safe chunks.
-			const overridesById = new Map<string, Array<{ occurrenceMs: number; startsAt: Date; endsAt: Date }>>();
+			// Moved/extra occurrences remind at their override time: both the occurrence override table and DAV
+			// override rows are folded into the parent series, in D1-safe chunks.
+			const overridesById = new Map<string, Array<{ occurrenceMs: number; startsAt: Date; endsAt: Date; title?: string | null; description?: string | null; location?: string | null }>>();
+			const seenOverrides = new Set<string>();
+			const addOverride = (eventId: string, occurrenceMs: number, startsAt: Date, endsAt: Date, title: string | null, description: string | null, location: string | null) => {
+				const key = `${eventId}:${occurrenceMs}`;
+				if (seenOverrides.has(key)) return;
+				seenOverrides.add(key);
+				const list = overridesById.get(eventId) ?? [];
+				list.push({ occurrenceMs, startsAt, endsAt, title, description, location });
+				overridesById.set(eventId, list);
+			};
 			for (const chunk of chunkIds(rows.map(({ event }) => event.id))) {
 				const overrideRows = await db.select().from(calendarEventOverrides).where(inArray(calendarEventOverrides.eventId, chunk));
-				for (const row of overrideRows) {
-					const list = overridesById.get(row.eventId) ?? [];
-					list.push({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt });
-					overridesById.set(row.eventId, list);
+				for (const row of overrideRows) addOverride(row.eventId, row.occurrenceMs, row.startsAt, row.endsAt, row.title, row.description, row.location);
+				const davRows = await db
+					.select({ id: calendarEvents.id, davObjectId: calendarEvents.davObjectId, recurrenceId: calendarEvents.recurrenceId, startsAt: calendarEvents.startsAt, endsAt: calendarEvents.endsAt, title: calendarEvents.title, description: calendarEvents.description, location: calendarEvents.location })
+					.from(calendarEvents)
+					.where(and(isNotNull(calendarEvents.davObjectId), ne(calendarEvents.davObjectId, calendarEvents.id), isNotNull(calendarEvents.recurrenceId), inArray(calendarEvents.davObjectId, chunk)));
+				for (const row of davRows) {
+					if (!row.davObjectId || !row.recurrenceId) continue;
+					addOverride(row.davObjectId, row.recurrenceId.getTime(), row.startsAt, row.endsAt, row.title, row.description, row.location);
 				}
 			}
 			for (const row of rows) {
@@ -72,8 +89,8 @@ export async function runCalendarReminders(env: CloudflareEnv, now: Date): Promi
 				const zone = normalizeTimeZone(event.timeZone);
 				for (const occurrence of due) {
 					await sendPushContent(env, [event.userId], {
-						title: event.title.slice(0, 180),
-						body: formatReminderBody(occurrence.start, zone, event.location),
+						title: (occurrence.title ?? event.title).slice(0, 180),
+						body: formatReminderBody(occurrence.start, zone, occurrence.location ?? event.location),
 						tag: `calendar:${event.id}:${occurrence.start.getTime()}`,
 						url: "/calendar",
 					});

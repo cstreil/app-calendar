@@ -2,7 +2,7 @@ import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEventOverrides, calendarEvents, davCalendarObjects } from "@mailflare/plugin-sdk/host/db/schema";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
-import { calendarEventColumns, calendarEventUid, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarEventUid, calendarSchemaReady, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { authenticateApiKeyValue } from "@mailflare/plugin-sdk/host/lib/api/key-auth";
 import { calendarAccessError } from "@mailflare/plugin-sdk/host/lib/calendar/api-auth";
 import { buildCalendarFeed, type FeedOccurrenceOverride } from "../../../system/lib/calendar/feed";
@@ -24,6 +24,7 @@ async function getHandler(request: Request) {
 	if (!key || key.scopes.length !== 1 || key.scopes[0] !== "calendar:read") return new Response("Unauthorized", { status: 401, headers: { "Cache-Control": "no-store" } });
 	const denied = calendarAccessError(key.user);
 	if (denied) return denied;
+	await ensureCalendarUidsForUser(env, key.user.id, { token: request });
 	const db = getDb(env);
 	const ready = await calendarSchemaReady(env);
 	const rows = await db
@@ -46,7 +47,7 @@ async function getHandler(request: Request) {
 			const rows = await db.select().from(calendarEventOverrides).where(inArray(calendarEventOverrides.eventId, chunk));
 			for (const row of rows) {
 				const list = overrides.get(row.eventId) ?? [];
-				list.push({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt });
+				list.push({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt, title: row.title, description: row.description, location: row.location });
 				overrides.set(row.eventId, list);
 			}
 		}
@@ -62,7 +63,7 @@ async function getHandler(request: Request) {
 			if (!row.davObjectId || row.davObjectId === row.id || !row.recurrenceId || !visibleIds.has(row.davObjectId)) continue;
 			if (isOffCalendarResponse(row.responseStatus)) continue;
 			const list = overrides.get(row.davObjectId) ?? [];
-			list.push({ occurrenceMs: row.recurrenceId.getTime(), startsAt: row.startsAt, endsAt: row.endsAt });
+			list.push({ occurrenceMs: row.recurrenceId.getTime(), startsAt: row.startsAt, endsAt: row.endsAt, title: row.title, description: row.description, location: row.location, ignoreExcluded: true });
 			overrides.set(row.davObjectId, list);
 		}
 	}

@@ -75,13 +75,13 @@ function eventInterval(event: CalendarEvent): number {
 }
 
 /** One edited occurrence (RECURRENCE-ID): replaces the rule occurrence at `occurrenceMs`, or adds an extra one when no rule occurrence has that start. */
-export type CalendarOccurrenceOverride = { occurrenceMs: number; startsAt: Date; endsAt: Date };
+export type CalendarOccurrenceOverride = { occurrenceMs: number; startsAt: Date; endsAt: Date; title?: string | null; description?: string | null; location?: string | null };
 
 /** A guest's latest RSVP on one occurrence of an organized series. */
 export type CalendarOccurrenceResponse = { occurrenceMs: number; guest: string; status: string };
 
 /** Overrides as they arrive from GET /api/calendar/events (Dates serialize to ISO strings). */
-export type CalendarOverridesInput = Record<string, Array<{ occurrenceMs: number; startsAt: string | Date; endsAt: string | Date }>>;
+export type CalendarOverridesInput = Record<string, Array<{ occurrenceMs: number; startsAt: string | Date; endsAt: string | Date; title?: string | null; description?: string | null; location?: string | null }>>;
 
 /** Converts the additive `overrides` map of the events list response into expander input. */
 export function toCalendarOverrides(input?: CalendarOverridesInput | null): Map<string, CalendarOccurrenceOverride[]> | undefined {
@@ -95,7 +95,7 @@ export function toCalendarOverrides(input?: CalendarOverridesInput | null): Map<
 			const startsAt = new Date(item.startsAt);
 			const endsAt = new Date(item.endsAt);
 			if (Number.isNaN(startsAt.getTime()) || Number.isNaN(endsAt.getTime())) continue;
-			parsed.push({ occurrenceMs: item.occurrenceMs, startsAt, endsAt });
+			parsed.push({ occurrenceMs: item.occurrenceMs, startsAt, endsAt, title: item.title ?? null, description: item.description ?? null, location: item.location ?? null });
 		}
 		if (parsed.length) map.set(id, parsed);
 	}
@@ -138,12 +138,20 @@ export function isPendingInvite(event: { responseStatus?: string | null; inviteM
   return event.responseStatus === "needs-action" && !!event.inviteMessageId;
 }
 
-export function calendarTimeZone(_event?: CalendarEvent | null): string {
+export function calendarTimeZone(event?: CalendarEvent | null): string {
+  const zone = event?.timeZone;
+  if (typeof zone === "string" && zone) {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: zone });
+      return zone;
+    } catch { /* not a usable IANA zone: fall back to the viewer's zone */ }
+  }
   return getUserTimeZone();
 }
 
-export function calendarAnchorDay(event: CalendarEvent | null, value: Date): number {
-  return zonedDateFields(value, calendarTimeZone(event)).getUTCDate();
+/** Day of the month a monthly repeat anchors on; the saved event zone is the viewer's zone (getUserTimeZone by default). */
+export function calendarAnchorDay(_event: CalendarEvent | null, value: Date, timeZone = getUserTimeZone()): number {
+  return zonedDateFields(value, timeZone).getUTCDate();
 }
 
 function recurrenceStartIndex(first: Date, repeat: CalendarRepeat, after: Date, timeZone: string, interval = 1): number {
@@ -188,20 +196,30 @@ export function expandCalendarEvents(events: CalendarEvent[], rangeStart: Date, 
       const startsAt = recurringStart(first, event.repeat, index, timeZone, event.repeatAnchorDay, nth, interval);
       if (startsAt >= rangeEnd || startsAt.getTime() >= until) break;
       ruleMs.add(startsAt.getTime());
-      if (excluded.has(startsAt.getTime()) || (event.repeat === "weekdays" && !repeatDays.includes(zonedDateFields(startsAt, timeZone).getUTCDay()))) continue;
+      const override = byMs.get(startsAt.getTime());
+      // A moved/renamed occurrence stands in even when the master also lists the instant as excluded.
+      if ((excluded.has(startsAt.getTime()) && !override) || (event.repeat === "weekdays" && !repeatDays.includes(zonedDateFields(startsAt, timeZone).getUTCDay()))) continue;
       const endsAt = new Date(startsAt.getTime() + duration);
-      if (endsAt > rangeStart) {
-        const override = byMs.get(startsAt.getTime());
-        occurrences.push(override
-          ? { ...event, id: `${event.id}@${startsAt.getTime()}`, seriesStartsAt: event.startsAt, startsAt: override.startsAt.toISOString(), endsAt: override.endsAt.toISOString() }
-          : { ...event, id: `${event.id}@${startsAt.getTime()}`, seriesStartsAt: event.startsAt, startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString() });
+      if (override) {
+        if (override.endsAt <= rangeStart || override.startsAt >= rangeEnd) continue;
+        occurrences.push({
+          ...event, id: `${event.id}@${startsAt.getTime()}`, seriesStartsAt: event.startsAt,
+          startsAt: override.startsAt.toISOString(), endsAt: override.endsAt.toISOString(),
+          title: override.title ?? event.title, description: override.description ?? event.description, location: override.location ?? event.location,
+        });
+      } else if (endsAt > rangeStart) {
+        occurrences.push({ ...event, id: `${event.id}@${startsAt.getTime()}`, seriesStartsAt: event.startsAt, startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString() });
       }
     }
-    // Overrides on no rule occurrence (RDATEs) are extra occurrences, unless excluded or outside the range.
+    // Overrides on no rule occurrence (RDATEs) are extra occurrences; an override always stands in for its date.
     for (const override of byMs.values()) {
-      if (ruleMs.has(override.occurrenceMs) || excluded.has(override.occurrenceMs)) continue;
+      if (ruleMs.has(override.occurrenceMs)) continue;
       if (override.endsAt <= rangeStart || override.startsAt >= rangeEnd) continue;
-      occurrences.push({ ...event, id: `${event.id}@${override.occurrenceMs}`, seriesStartsAt: event.startsAt, startsAt: override.startsAt.toISOString(), endsAt: override.endsAt.toISOString() });
+      occurrences.push({
+        ...event, id: `${event.id}@${override.occurrenceMs}`, seriesStartsAt: event.startsAt,
+        startsAt: override.startsAt.toISOString(), endsAt: override.endsAt.toISOString(),
+        title: override.title ?? event.title, description: override.description ?? event.description, location: override.location ?? event.location,
+      });
     }
   }
   return occurrences.sort((a, b) => a.startsAt.localeCompare(b.startsAt));
@@ -224,15 +242,16 @@ export function nextCalendarOccurrence(event: CalendarEvent, after: Date, overri
     const startsAt = recurringStart(first, event.repeat, index, timeZone, event.repeatAnchorDay, nth, interval);
     if (startsAt.getTime() >= until) break;
     ruleMs.add(startsAt.getTime());
-    if (excluded.has(startsAt.getTime()) || (event.repeat === "weekdays" && !repeatDays.includes(zonedDateFields(startsAt, timeZone).getUTCDay()))) continue;
-    const effective = byMs.get(startsAt.getTime())?.startsAt ?? startsAt;
+    const override = byMs.get(startsAt.getTime());
+    if ((excluded.has(startsAt.getTime()) && !override) || (event.repeat === "weekdays" && !repeatDays.includes(zonedDateFields(startsAt, timeZone).getUTCDay()))) continue;
+    const effective = override?.startsAt ?? startsAt;
     if (effective < after) continue;
     next = effective;
     break;
   }
   // An extra occurrence (RDATE) can be earlier than the next rule occurrence.
   for (const override of byMs.values()) {
-    if (ruleMs.has(override.occurrenceMs) || excluded.has(override.occurrenceMs) || override.startsAt < after) continue;
+    if (ruleMs.has(override.occurrenceMs) || override.startsAt < after) continue;
     if (!next || override.startsAt < next) next = override.startsAt;
   }
   return next;

@@ -88,27 +88,57 @@ export function parseDurationParts(value: unknown): DurationParts | null {
 	return { negative, days: totalDays, ms };
 }
 
-/** Formats a non-negative duration; exact whole days of all-day events use the day form. */
-export function formatDuration(value: number, allDay = false): string {
-	const totalSeconds = Math.max(0, Math.floor(value / 1000));
-	if (allDay) {
-		const days = Math.max(1, Math.round(value / DAY_MS));
-		return `P${days}D`;
-	}
-	if (totalSeconds === 0) return "PT0S";
-	const days = Math.floor(totalSeconds / 86400);
-	const hours = Math.floor((totalSeconds % 86400) / 3600);
-	const minutes = Math.floor((totalSeconds % 3600) / 60);
-	const seconds = totalSeconds % 60;
+/** Formats a duration component with an explicit nominal day part followed by absolute time. */
+export function formatNominalDuration(days: number, ms: number): string {
+	const wholeSeconds = Math.max(0, Math.floor(ms / 1000));
+	const safeDays = Math.max(0, Math.floor(days));
+	if (safeDays === 0 && wholeSeconds === 0) return "PT0S";
 	let out = "P";
-	if (days) out += `${days}D`;
-	if (hours || minutes || seconds) {
+	if (safeDays > 0) out += `${safeDays}D`;
+	if (wholeSeconds > 0) {
+		const hours = Math.floor(wholeSeconds / 3600);
+		const minutes = Math.floor((wholeSeconds % 3600) / 60);
+		const seconds = wholeSeconds % 60;
 		out += "T";
 		if (hours) out += `${hours}H`;
 		if (minutes) out += `${minutes}M`;
 		if (seconds) out += `${seconds}S`;
 	}
 	return out;
+}
+
+/** Formats an absolute duration without turning 24 hours into a nominal day. */
+export function formatDuration(value: number, allDay = false): string {
+	if (allDay) return formatDurationDays(Math.round(value / DAY_MS));
+	return formatNominalDuration(0, value);
+}
+
+/** The nominal day part and remaining absolute time between two instants in `zone` (JSCalendar duration semantics). */
+export function nominalDurationBetween(start: Date, end: Date, zone: string): { days: number; ms: number } {
+	const timeZone = normalizeTimeZone(zone);
+	const startFields = zonedDateFields(start, timeZone);
+	const endFields = zonedDateFields(end, timeZone);
+	const startDay = Date.UTC(startFields.getUTCFullYear(), startFields.getUTCMonth(), startFields.getUTCDate());
+	const endDay = Date.UTC(endFields.getUTCFullYear(), endFields.getUTCMonth(), endFields.getUTCDate());
+	let days = Math.max(0, Math.round((endDay - startDay) / DAY_MS));
+	const startWall = new Date(Date.UTC(startFields.getUTCFullYear(), startFields.getUTCMonth(), startFields.getUTCDate() + days, startFields.getUTCHours(), startFields.getUTCMinutes(), startFields.getUTCSeconds()));
+	let after = dateFromZonedFields(startWall, timeZone);
+	let remaining = end.getTime() - after.getTime();
+	if (remaining < 0 && days > 0) {
+		days -= 1;
+		const previousWall = new Date(Date.UTC(startFields.getUTCFullYear(), startFields.getUTCMonth(), startFields.getUTCDate() + days, startFields.getUTCHours(), startFields.getUTCMinutes(), startFields.getUTCSeconds()));
+		after = dateFromZonedFields(previousWall, timeZone);
+		remaining = end.getTime() - after.getTime();
+	}
+	if (remaining < 0) remaining = 0;
+	return { days, ms: remaining };
+}
+
+/** The JSCalendar Duration between two instants, counting calendar days on the wall clock first. */
+export function durationBetween(start: Date, end: Date, zone: string, allDay = false): string {
+	if (allDay) return formatDurationDays(Math.max(1, localDaySpan(start, end, zone)));
+	const parts = nominalDurationBetween(start, end, zone);
+	return formatNominalDuration(parts.days, parts.ms);
 }
 
 export function formatDurationDays(days: number): string {

@@ -21,6 +21,8 @@ ALTER TABLE `calendar_events` ADD `use_default_alerts` boolean DEFAULT false NOT
 --> statement-breakpoint
 ALTER TABLE `calendar_events` ADD `extra` longtext;
 --> statement-breakpoint
+ALTER TABLE `calendar_events` ADD `sent_uid` longtext;
+--> statement-breakpoint
 -- NULL uid (override rows) are distinct on SQLite, PostgreSQL and MySQL.
 CREATE UNIQUE INDEX `calendar_events_user_uid_idx` ON `calendar_events` (`user_id`,`uid`);
 --> statement-breakpoint

@@ -85,20 +85,21 @@ export function repeatsDuring(event: ExistingCalendarEvent, start: Date, end: Da
 		day.setUTCHours(firstWall.getUTCHours(), firstWall.getUTCMinutes(), firstWall.getUTCSeconds(), firstWall.getUTCMilliseconds());
 		if (!ruleOccursOnDay(event, day, firstWall, interval)) continue;
 		const occurrence = dateFromZonedFields(day, zone);
-		if (occurrence < first || (event.repeatUntil && occurrence >= event.repeatUntil) || excluded.has(occurrence.getTime())) {
+		const override = byMs.get(occurrence.getTime());
+		// A moved occurrence stands in even if the master also lists its instant as excluded.
+		if (occurrence < first || (event.repeatUntil && occurrence >= event.repeatUntil) || (excluded.has(occurrence.getTime()) && !override)) {
 			decided.add(occurrence.getTime());
 			continue;
 		}
 		decided.add(occurrence.getTime());
 		// A moved occurrence blocks at its override time, not its original time.
-		const override = byMs.get(occurrence.getTime());
 		const blockedStart = override?.startsAt ?? occurrence;
 		const blockedEnd = override ? override.endsAt : new Date(occurrence.getTime() + duration);
 		if (blockedStart < end && blockedEnd > start) return true;
 	}
-	// Extra occurrences (RDATEs) block at their own times.
+	// Extra occurrences (RDATEs) block at their own times; an override stands in even if its date is excluded.
 	for (const override of byMs.values()) {
-		if (excluded.has(override.occurrenceMs) || decided.has(override.occurrenceMs)) continue;
+		if (decided.has(override.occurrenceMs)) continue;
 		if (override.startsAt < end && override.endsAt > start) return true;
 	}
 	return false;
@@ -166,16 +167,12 @@ export async function createBookedCalendarEventsWithUid(env: CloudflareEnv, even
 	const nowSeconds = Math.floor(Date.now() / 1000);
 	const ready = await calendarSchemaReady(env);
 	const uid = `${newId("bkg")}@mailflare`;
-	const hostRows = hostIds.map((id) => ({ hostId: id, eventId: newId("evt"), organizer: null as string | null }));
-	if (ready && hostRows.length) {
-		const hostUsers = await getDb(env).select({ id: users.id, email: users.email }).from(users).where(inArray(users.id, hostIds));
-		const byId = new Map(hostUsers.map((row) => [row.id, row.email]));
-		for (const row of hostRows) row.organizer = byId.get(row.hostId) ?? null;
-	}
+	const hostRows = hostIds.map((id) => ({ hostId: id, eventId: newId("evt") }));
 	const guestList = [guestEmail, ...guestEmails];
-	const requested = sql.join(hostRows.map((row) => ready
-		? sql`select ${row.hostId} as host_id, ${row.eventId} as event_id, ${uid} as uid, ${row.organizer} as organizer, ${buildParticipantsJson({ organizer: row.organizer, attendees: guestList, attendeeResponses: null })} as participants`
-		: sql`select ${row.hostId} as host_id, ${row.eventId} as event_id`), sql` union all `);
+	// Fixed per-booking values are bound once; only the host id and its new event id vary per host, keeping
+	// the statement under D1's 100 bound parameters for 20 hosts.
+	const participants = buildParticipantsJson({ organizer: null, attendees: guestList, attendeeResponses: null }) ?? "{}";
+	const requested = sql.join(hostRows.map((row) => sql`select ${row.hostId} as host_id, ${row.eventId} as event_id`), sql` union all `);
 	const hostList = sql.join(hostIds.map((id) => sql`${id}`), sql`, `);
 	// The same events availableBookingSlots ignores: declined, cancelled and not-yet-answered ones are not on the calendar.
 	const offCalendar = sql.join(OFF_CALENDAR_RESPONSES.map((status) => sql`${status}`), sql`, `);
@@ -183,10 +180,10 @@ export async function createBookedCalendarEventsWithUid(env: CloudflareEnv, even
 	const description = [`Booked by ${guestName} (${guestEmail})`, notes].filter(Boolean).join("\n\n");
 	const selectedColumns = ready
 		? sql`requested_hosts.event_id, requested_hosts.host_id, null, ${`${event.name} with ${guestName}`}, ${description}, ${event.location},
-			${JSON.stringify([guestEmail, ...guestEmails])}, ${event.color}, 'none', '[]', '[]', ${event.timeZone}, ${startSeconds}, ${endSeconds}, ${nowSeconds}, ${nowSeconds},
-			requested_hosts.uid, requested_hosts.organizer, 'busy', requested_hosts.participants`
+			${JSON.stringify(guestList)}, ${event.color}, 'none', '[]', '[]', ${event.timeZone}, ${startSeconds}, ${endSeconds}, ${nowSeconds}, ${nowSeconds},
+			${uid}, (select ${users.email} from ${users} where ${users.id} = requested_hosts.host_id), 'busy', ${participants}`
 		: sql`requested_hosts.event_id, requested_hosts.host_id, null, ${`${event.name} with ${guestName}`}, ${description}, ${event.location},
-			${JSON.stringify([guestEmail, ...guestEmails])}, ${event.color}, 'none', '[]', '[]', ${event.timeZone}, ${startSeconds}, ${endSeconds}, ${nowSeconds}, ${nowSeconds}`;
+			${JSON.stringify(guestList)}, ${event.color}, 'none', '[]', '[]', ${event.timeZone}, ${startSeconds}, ${endSeconds}, ${nowSeconds}, ${nowSeconds}`;
 	const result = await getDb(env).run(sql`insert into ${calendarEvents} (${columns})
 		select ${selectedColumns}
 		from (${requested}) requested_hosts

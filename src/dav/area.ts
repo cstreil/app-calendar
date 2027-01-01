@@ -102,13 +102,21 @@ async function calendarQuery(ctx: DavContext, root: DavElement, wanted: DavEleme
 	// Candidates in id order, a page at a time. A series that ended before the range cannot match and is skipped
 	// without counting; scanning stops at MAX_LISTED rows, like the cap on the candidates themselves.
 	const rows: CalendarResource[] = [];
+	const loaded = new Set<string>();
+	const endedNative: CalendarResource[] = [];
 	let truncated = false;
 	for (let after: string | undefined, scanned = 0; ; ) {
-		const page = await listCalendar(ctx.env, ctx.userId, MAX_QUERY_CANDIDATES, where, after);
+		const page = await listCalendar(ctx.env, ctx.userId, MAX_QUERY_CANDIDATES, where, after, ctx.request);
 		const cut = page.length > MAX_QUERY_CANDIDATES;
 		const taken = cut ? page.slice(0, MAX_QUERY_CANDIDATES) : page;
 		scanned += taken.length;
-		rows.push(...(range ? taken.filter((resource) => !endedBefore(resource, range.start)) : taken));
+		if (range) {
+			for (const resource of taken) {
+				if (!endedBefore(resource, range.start)) rows.push(resource);
+				// A native series that ended before the range may still have a moved occurrence inside it.
+				else if (!isDavMaster(resource)) endedNative.push(resource);
+			}
+		} else rows.push(...taken);
 		if (rows.length > MAX_QUERY_CANDIDATES || (cut && scanned >= MAX_LISTED)) {
 			truncated = true;
 			break;
@@ -116,15 +124,31 @@ async function calendarQuery(ctx: DavContext, root: DavElement, wanted: DavEleme
 		if (!cut) break;
 		after = taken[taken.length - 1].id;
 	}
+	if (range && endedNative.length) {
+		await withOverrides(ctx.env, ctx.userId, endedNative, ctx.request);
+		for (const resource of endedNative) {
+			if (!resource.overrides.some((row) => row.endsAt > range.start && row.startsAt < range.end)) continue;
+			rows.push(resource);
+			loaded.add(resource.id);
+		}
+		rows.sort((a, b) => a.id.localeCompare(b.id));
+		if (rows.length > MAX_QUERY_CANDIDATES) truncated = true;
+	}
 	const candidates = (query.uid ? rows.filter((resource) => resource.uid === query.uid) : rows).slice(0, MAX_QUERY_CANDIDATES);
 	// Override rows are loaded only where they matter: a DAV series the master alone does not put in range (an override
 	// may), and below, the series that are returned (their data needs them).
-	const loaded = new Set<string>();
 	let verdicts = range ? candidates.map((resource) => occursInRange(resource, range.start, range.end)) : [];
 	if (range) {
-		const undecided = candidates.filter((resource, i) => !verdicts[i].match && !verdicts[i].exhausted && isDavMaster(resource));
-		await withOverrides(ctx.env, ctx.userId, undecided);
+		const undecided = candidates.filter((resource, i) => !verdicts[i].match && !verdicts[i].exhausted);
+		await withOverrides(ctx.env, ctx.userId, undecided, ctx.request);
 		for (const resource of undecided) loaded.add(resource.id);
+		// A recurring master that matches through its rule still needs its overrides: the matching instant may be
+		// an overridden occurrence whose replacement moved out of the range (and must then not match).
+		const recurringMatched = candidates.filter((resource, i) => verdicts[i].match && !loaded.has(resource.id) && resource.master.repeat !== "none");
+		if (recurringMatched.length) {
+			await withOverrides(ctx.env, ctx.userId, recurringMatched, ctx.request);
+			for (const resource of recurringMatched) loaded.add(resource.id);
+		}
 		verdicts = candidates.map((resource, i) => (loaded.has(resource.id) ? occursInRange(resource, range.start, range.end) : verdicts[i]));
 	}
 	let exhausted = 0;
@@ -142,7 +166,7 @@ async function calendarQuery(ctx: DavContext, root: DavElement, wanted: DavEleme
 		}
 		matched.push(resource);
 	}
-	await withOverrides(ctx.env, ctx.userId, matched.filter((resource) => !loaded.has(resource.id)));
+	await withOverrides(ctx.env, ctx.userId, matched.filter((resource) => !loaded.has(resource.id)), ctx.request);
 	const seqs = await etagSeqs(ctx.env, calendarCollectionId(ctx.userId), matched.map((resource) => resource.id));
 	return streamMultistatus(respondCalendar(ctx, matched, seqs, wanted), { href, trailer: () => (truncated ? [{ href, status: 507, error: "<D:number-of-matches-within-limits/>" }] : []) });
 }
@@ -183,12 +207,12 @@ const adapter: DavAreaAdapter = {
 		return this.loadMeta(ctx, name);
 	},
 	async loadMeta(ctx, name) {
-		const [resource] = await loadCalendarByNames(ctx.env, ctx.userId, [name]);
+		const [resource] = await loadCalendarByNames(ctx.env, ctx.userId, [name], true, ctx.request);
 		return resource ? calendarMember(resource, await etagSeqs(ctx.env, calendarCollectionId(ctx.userId), [resource.id]), ctx.timeZone) : null;
 	},
 	multigetSize: CALENDAR_CHUNK,
 	async *multiget(ctx, names, wanted, found) {
-		const resources = await loadCalendarByNames(ctx.env, ctx.userId, names, false);
+		const resources = await loadCalendarByNames(ctx.env, ctx.userId, names, false, ctx.request);
 		const seqs = await etagSeqs(ctx.env, calendarCollectionId(ctx.userId), resources.map((resource) => resource.id));
 		for (const resource of resources) found.add(resource.name);
 		yield* respondCalendar(ctx, resources, seqs, wanted);

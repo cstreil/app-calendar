@@ -90,10 +90,28 @@ export function sameZonedDay(a: Date, b: Date, zone: string | null | undefined):
  * `exclude` is the exclusion list and `shift` maps an override's recurrence_id, both by the same wall-clock delta, so a
  * skipped or moved occurrence still points at the occurrence it meant.
  */
-export function shiftCustomSeries(existing: { startsAt: Date; excludedOccurrences: string }, startsAt: Date, timeZone: string | null | undefined): { excludedOccurrences: string; shift: (at: Date) => Date; moved: boolean } | null {
+export function shiftSeriesTimes(existing: { startsAt: Date; excludedOccurrences: string }, startsAt: Date, timeZone: string | null | undefined): { excludedOccurrences: string; shift: (at: Date) => Date; moved: boolean } {
 	const zone = normalizeTimeZone(timeZone);
-	if (!sameZonedDay(existing.startsAt, startsAt, zone)) return null;
 	const delta = zonedDateFields(startsAt, zone).getTime() - zonedDateFields(existing.startsAt, zone).getTime();
 	const shift = (at: Date) => (delta === 0 ? at : dateFromZonedFields(new Date(zonedDateFields(at, zone).getTime() + delta), zone));
 	return { excludedOccurrences: JSON.stringify(parseExcludedOccurrences(existing.excludedOccurrences).map((at) => shift(new Date(at)).getTime())), shift, moved: delta !== 0 };
+}
+
+export function shiftCustomSeries(existing: { startsAt: Date; excludedOccurrences: string }, startsAt: Date, timeZone: string | null | undefined): { excludedOccurrences: string; shift: (at: Date) => Date; moved: boolean } | null {
+	const zone = normalizeTimeZone(timeZone);
+	if (!sameZonedDay(existing.startsAt, startsAt, zone)) return null;
+	return shiftSeriesTimes(existing, startsAt, timeZone);
+}
+
+/**
+ * Shift only the wall-clock time of day (for a split fork whose new series starts on a later date than the old
+ * series start), so recurrence ids/exclusions keep their dates and move by the edited time of day.
+ */
+export function shiftTimeOfDay(from: Date, to: Date, timeZone: string | null | undefined): (at: Date) => Date {
+	const zone = normalizeTimeZone(timeZone);
+	const fromFields = zonedDateFields(from, zone);
+	const toFields = zonedDateFields(to, zone);
+	const timeOf = (fields: Date) => fields.getUTCHours() * 3_600_000 + fields.getUTCMinutes() * 60_000 + fields.getUTCSeconds() * 1000 + fields.getUTCMilliseconds();
+	const delta = timeOf(toFields) - timeOf(fromFields);
+	return (at: Date) => (delta === 0 ? at : dateFromZonedFields(new Date(zonedDateFields(at, zone).getTime() + delta), zone));
 }

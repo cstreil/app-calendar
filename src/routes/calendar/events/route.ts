@@ -1,17 +1,17 @@
 import { recordEventSaved } from "../../../system/lib/calendar/activity";
-import { and, eq, gte, inArray, isNull, lt, ne, or } from "drizzle-orm";
+import { and, eq, gte, inArray, lt, ne, or } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEventOverrides, calendarEvents, calendarOccurrenceResponses } from "@mailflare/plugin-sdk/host/db/schema";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
-import { sendEmail } from "@mailflare/plugin-sdk/host/lib/email/send";
-import { sendToAttendees } from "../../../system/lib/calendar/invite-delivery";
 import { assertInviteesAllowed } from "@mailflare/plugin-sdk/host/lib/deliverability/suppression";
 import { SuppressedRecipientError, suppressedRecipientBody } from "@mailflare/plugin-sdk/host/lib/deliverability/suppression-utils";
-import { createCalendarInvitation } from "@mailflare/plugin-sdk/host/lib/calendar/utils";
+import { planScheduling, deliverScheduling } from "../../../system/lib/calendar/scheduling";
+import { inviteStatusesForEvents } from "../../../system/lib/calendar/outbox";
 import { buildParticipantsJson, calendarEventColumns, calendarSchemaReady, defaultCalendarUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
-import { insertCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
+import { insertCalendarEvent, runCalendarBatch } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
+import { normalizeCalendarRecipients } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
 import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { normalizeReminderMinutes } from "@mailflare/plugin-sdk/host/lib/calendar/reminder-utils";
 import { DEFAULT_REPEAT_DAYS, normalizeCalendarRepeat, normalizeCalendarRepeatDays, normalizeRepeatInterval, normalizeRepeatWeek, normalizeRepeatWeekday } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
@@ -40,15 +40,14 @@ async function getHandler(request: Request) {
 			eq(calendarEvents.userId, user.id),
 			lt(calendarEvents.startsAt, end),
 			or(gte(calendarEvents.endsAt, start), ne(calendarEvents.repeat, "none")),
-			or(isNull(calendarEvents.davObjectId), eq(calendarEvents.davObjectId, calendarEvents.id)),
 		))
 		.orderBy(calendarEvents.startsAt);
 	// Additive occurrence data for the expanders: moved/extra occurrences and per-occurrence guest replies.
-	const overrides: Record<string, Array<{ occurrenceMs: number; startsAt: Date; endsAt: Date }>> = {};
+	const overrides: Record<string, Array<{ occurrenceMs: number; startsAt: Date; endsAt: Date; title: string | null; description: string | null; location: string | null }>> = {};
 	const occurrenceResponses: Record<string, Array<{ occurrenceMs: number; guest: string; status: string }>> = {};
 	if (events.length) {
 		const ids = events.map((event) => event.id);
-		const overrideRows: Array<{ eventId: string; occurrenceMs: number; startsAt: Date; endsAt: Date }> = [];
+		const overrideRows: Array<{ eventId: string; occurrenceMs: number; startsAt: Date; endsAt: Date; title: string | null; description: string | null; location: string | null }> = [];
 		const responseRows: Array<{ eventId: string; occurrenceMs: number; guest: string; status: string }> = [];
 		for (const chunk of chunkIds(ids)) {
 			const [chunkOverrides, chunkResponses] = await Promise.all([
@@ -58,13 +57,19 @@ async function getHandler(request: Request) {
 			overrideRows.push(...chunkOverrides);
 			responseRows.push(...chunkResponses);
 		}
-		for (const row of overrideRows) (overrides[row.eventId] ??= []).push({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt });
+		for (const row of overrideRows) (overrides[row.eventId] ??= []).push({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt, title: row.title, description: row.description, location: row.location });
 		for (const row of responseRows) {
 			// occurrence_ms 0 is the private per-guest ordering row for whole-series answers, not an occurrence.
 			if (row.occurrenceMs > 0) (occurrenceResponses[row.eventId] ??= []).push({ occurrenceMs: row.occurrenceMs, guest: row.guest, status: row.status });
 		}
 	}
-	return NextResponse.json({ events, overrides, occurrenceResponses });
+	const inviteStatuses = await inviteStatusesForEvents(db, events as Array<{ id: string; extra?: string | null }>);
+	return NextResponse.json({
+		events: events.map((event) => ({ ...event, inviteStatuses: inviteStatuses[event.id] ?? {} })),
+		overrides,
+		occurrenceResponses,
+		inviteStatuses,
+	});
 }
 
 async function postHandler(request: Request) {
@@ -87,8 +92,8 @@ async function postHandler(request: Request) {
 	const repeatUntil = repeat === "none" ? null : parsedUntil ?? null;
 	if (repeat !== "monthly" && (repeatWeekday != null || repeatWeek != null)) return NextResponse.json({ error: "Weekday repeats are only valid for monthly events" }, { status: 400 });
 	if (repeat === "monthly" && (repeatWeekday == null) !== (repeatWeek == null)) return NextResponse.json({ error: "Set both a weekday and a week for this repeat" }, { status: 400 });
-	// A listed-days repeat steps day by day, so its interval is always 1.
-	const attendees = (input.attendees ?? []).map((email) => email.trim()).filter((email) => /^\S+@\S+\.\S+$/.test(email));
+	// A listed-days repeat steps day by day, so its interval is always 1. One shared normaliser with the planner.
+	const attendees = normalizeCalendarRecipients(input.attendees ?? []);
 	if (attendees.length && input.mailboxId && !calendarKeyCanSendInvitations(key, input.mailboxId)) return NextResponse.json({ error: "Sending invitations requires mail send permission for this mailbox" }, { status: 403 });
 	if (attendees.length && input.mailboxId) {
 		// Before the event is stored: a refused invitation leaves nothing behind, so a retry cannot duplicate it.
@@ -134,15 +139,39 @@ async function postHandler(request: Request) {
 		organizer,
 		participants: buildParticipantsJson({ organizer, attendees, attendeeResponses: null }),
 	};
-	await insertCalendarEvent(getDb(env), user.id, savedEvent, { schemaReady });
+	const holdInvites = meetingFailure !== null && input.sendWithoutVideo !== true;
+	const planned = attendees.length && input.mailboxId && !holdInvites
+		? await planScheduling({
+			userId: user.id,
+			env,
+			sendSchedulingMessages: true,
+			changes: [{
+				action: "create",
+				eventId: event.id,
+				before: null,
+				after: { ...savedEvent, fromAddress: input.from ?? null, excludedOccurrences: "[]", overrides: [], eventSequence: 0 },
+			}],
+			mailboxId: input.mailboxId,
+			from: input.from ?? null,
+			allowedMailboxIds: key?.mailboxIds ?? null,
+		})
+		: null;
+	if (planned && !planned.ok) {
+		return NextResponse.json({ error: planned.setError.description ?? "The invitation could not be scheduled" }, { status: planned.setError.type === "forbidden" ? 403 : 422 });
+	}
+	const db = getDb(env);
+	const statements: unknown[] = [];
+	await insertCalendarEvent(db, user.id, savedEvent, { schemaReady, batch: statements });
+	if (planned?.ok) statements.push(...planned.statements);
+	// The event row and its outbox rows commit or roll back together.
+	await runCalendarBatch(db, statements);
 	await recordEventSaved(env, user.id, event.id, null, savedEvent.attendees, request);
 	let inviteErrors: string[] = [];
 	// Invitations go out once the link is saved. After a failed room they wait for a retry, unless the caller said to go without.
-	const holdInvites = meetingFailure !== null && input.sendWithoutVideo !== true;
 	if (holdInvites && attendees.length && input.mailboxId && input.requestId) await holdMeetingInvites(env, user.id, input.requestId, true);
-	if (attendees.length && input.mailboxId && !holdInvites) {
-		const calendarFile = createCalendarInvitation({ title: event.title, description: event.description, location: event.location, startsAt, endsAt, uid: savedEvent.uid, allDay: event.allDay, timeZone: savedEvent.timeZone, organizer: input.from || undefined, attendees, sequence: 0, reminderMinutes: event.reminderMinutes, repeat, repeatDays, repeatAnchorDay: event.repeatAnchorDay, repeatUntil, repeatInterval, repeatWeekday, repeatWeek, excludedOccurrences: [], overrides: [] });
-		inviteErrors = await sendToAttendees(env, attendees, (to) => sendEmail(env, { userId: user.id, mailboxId: input.mailboxId!, from: input.from ?? "", to, subject: `Invitation: ${event.title}`, text: event.description || `You are invited to ${event.title}.`, attachments: [{ filename: "invite.ics", type: "text/calendar; charset=utf-8", content: calendarFile }] }));
+	if (planned?.ok) {
+		const delivered = await deliverScheduling(env, planned.planId, { allowedMailboxIds: key?.mailboxIds ?? null });
+		inviteErrors = delivered.failed.map((entry) => entry.recipient);
 	}
 	return NextResponse.json({
 		event: savedEvent,

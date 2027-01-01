@@ -21,6 +21,8 @@ ALTER TABLE "calendar_events" ADD COLUMN "use_default_alerts" boolean DEFAULT fa
 --> statement-breakpoint
 ALTER TABLE "calendar_events" ADD COLUMN "extra" text;
 --> statement-breakpoint
+ALTER TABLE "calendar_events" ADD COLUMN "sent_uid" text;
+--> statement-breakpoint
 -- NULL uid (override rows) are distinct on SQLite, PostgreSQL and MySQL.
 CREATE UNIQUE INDEX "calendar_events_user_uid_idx" ON "calendar_events" USING btree ("user_id","uid");
 --> statement-breakpoint

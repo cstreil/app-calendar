@@ -15,7 +15,7 @@ export function InviteResponseDialog({ event, onClose, onAnswered }: { event: Ca
 	const { t } = useLanguage();
 	const [pending, setPending] = useState<Answer | null>(null);
 
-	const [unconfirmed, setUnconfirmed] = useState<{ answer: Answer; link: string | null } | null>(null);
+	const [unconfirmed, setUnconfirmed] = useState<{ answer: Answer; link: string | null; gone?: boolean } | null>(null);
 
 	useEffect(() => {
 		setUnconfirmed(null);
@@ -29,10 +29,16 @@ export function InviteResponseDialog({ event, onClose, onAnswered }: { event: Ca
 			const response = await authFetch(`/api/messages/${event.inviteMessageId}/invite`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ response: answer }) });
 			const data = await response.json().catch(() => ({})) as { error?: string; icloudReply?: string; appleLink?: string };
 			if (!response.ok) throw new Error(data.error ?? t("invite.failed"));
+			const goneReply = data.icloudReply === "gone";
 			const unconfirmedReply = data.icloudReply === "unconfirmed";
 			const link = unconfirmedReply && typeof data.appleLink === "string" && data.appleLink.startsWith("https://www.icloud.com/calendar/event/#")
 				? data.appleLink
 				: null;
+			if (goneReply) {
+				setUnconfirmed({ answer, link: null, gone: true });
+				onAnswered();
+				return;
+			}
 			if (unconfirmedReply) {
 				setUnconfirmed({ answer, link });
 				onAnswered();
@@ -62,24 +68,32 @@ export function InviteResponseDialog({ event, onClose, onAnswered }: { event: Ca
 							{event.location && <p className="break-words text-neutral-600">{event.location}</p>}
 							{event.description && <p className="whitespace-pre-wrap break-words text-neutral-600">{event.description}</p>}
 						</div>
-						<div className="flex flex-wrap items-center gap-2">
-							<Button disabled={pending !== null} onClick={() => void respond("accepted")}>{t("invite.accept")}</Button>
-							<Button disabled={pending !== null} onClick={() => void respond("tentative")} variant="outline">{t("invite.maybe")}</Button>
-							<Button disabled={pending !== null} onClick={() => void respond("declined")} variant="outline">{t("invite.decline")}</Button>
-							<a href={`/inbox/${event.inviteMessageId}`} className="text-sm font-medium text-blue-700 hover:underline">{t("invite.openMessage")}</a>
-						</div>
+						{!unconfirmed?.gone && (
+							<div className="flex flex-wrap items-center gap-2">
+								<Button disabled={pending !== null} onClick={() => void respond("accepted")}>{t("invite.accept")}</Button>
+								<Button disabled={pending !== null} onClick={() => void respond("tentative")} variant="outline">{t("invite.maybe")}</Button>
+								<Button disabled={pending !== null} onClick={() => void respond("declined")} variant="outline">{t("invite.decline")}</Button>
+								<a href={`/inbox/${event.inviteMessageId}`} className="text-sm font-medium text-blue-700 hover:underline">{t("invite.openMessage")}</a>
+							</div>
+						)}
 						{unconfirmed && (
 							<div role="status" className="rounded-lg border border-line bg-surface p-3 text-xs text-fg-secondary">
-								<p>{unconfirmed.link ? t("invite.icloudNotConfirmed") : t("invite.icloudNotDelivered")}</p>
+								<p>{unconfirmed.gone ? t("invite.icloudEventGone") : unconfirmed.link ? t("invite.icloudNotConfirmed") : t("invite.icloudNotDelivered")}</p>
 								<div className="mt-2 flex flex-wrap items-center gap-2">
-									{unconfirmed.link && (
+									{!unconfirmed.gone && unconfirmed.link && (
 										<a href={unconfirmed.link} target="_blank" rel="noopener noreferrer" className="inline-flex items-center rounded-full bg-primary px-3 py-1.5 text-xs font-medium text-white hover:opacity-90">
 											{t("invite.openAppleInvitation")}
 										</a>
 									)}
-									<Button size="sm" variant="outline" disabled={pending !== null} onClick={() => void respond(unconfirmed.answer)} className="rounded-full px-3 text-xs">
-										{t("undo.retry")}
-									</Button>
+									{unconfirmed.gone ? (
+										<Button size="sm" variant="outline" disabled={pending !== null} onClick={() => void respond("declined")} className="rounded-full px-3 text-xs">
+											{t("invite.removeFromCalendar")}
+										</Button>
+									) : (
+										<Button size="sm" variant="outline" disabled={pending !== null} onClick={() => void respond(unconfirmed.answer)} className="rounded-full px-3 text-xs">
+											{t("undo.retry")}
+										</Button>
+									)}
 								</div>
 							</div>
 						)}

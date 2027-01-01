@@ -52,8 +52,8 @@ function parseByDay(value: string): JscalendarNDay[] | null {
 		if (match[1]) {
 			const nth = integerInRange(match[1], -MAX_ORDINAL, MAX_ORDINAL);
 			if (nth === null) return null;
-			out.push({ day, nthOfPeriod: nth });
-		} else out.push({ day });
+			out.push({ "@type": "NDay", day, nthOfPeriod: nth });
+		} else out.push({ "@type": "NDay", day });
 	}
 	return out;
 }
@@ -171,9 +171,17 @@ export function rruleToJscalendar(value: string, options: { eventZone?: string |
 		result.byWeekNo = byWeekNo;
 	}
 	if (seen.has("BYMONTH")) {
-		const months = intList(seen.get("BYMONTH")!, 1, 12, false);
-		if (!months) return null;
-		result.byMonth = months.map((month) => String(month));
+		const rawMonths = seen.get("BYMONTH")!.split(",");
+		if (!rawMonths.length || rawMonths.length > MAX_LIST) return null;
+		const months: string[] = [];
+		for (const rawMonth of rawMonths) {
+			const monthMatch = /^(\d{1,2})(L)?$/.exec(rawMonth.trim().toUpperCase());
+			if (!monthMatch) return null;
+			const month = Number(monthMatch[1]);
+			if (!Number.isInteger(month) || month < 1 || month > 13) return null;
+			months.push(`${month}${monthMatch[2] ?? ""}`);
+		}
+		result.byMonth = months;
 	}
 	if (seen.has("BYSETPOS")) {
 		const positions = intList(seen.get("BYSETPOS")!, -366, 366);
@@ -195,7 +203,7 @@ export function rruleToJscalendar(value: string, options: { eventZone?: string |
 	if (seen.has("RSCALE")) {
 		const rscale = seen.get("RSCALE")!;
 		if (!/^[A-Za-z0-9-]{1,64}$/.test(rscale)) return null;
-		result.rscale = rscale;
+		result.rscale = rscale.toLowerCase();
 	}
 	if (seen.has("SKIP")) {
 		const skip = seen.get("SKIP")!.toLowerCase();
@@ -281,7 +289,7 @@ export function jscalendarToRrule(rule: unknown, options: { eventZone?: string |
 			if (item.nthOfPeriod !== undefined) {
 				const nth = item.nthOfPeriod;
 				if (typeof nth !== "number" || !Number.isInteger(nth) || nth === 0 || Math.abs(nth) > MAX_ORDINAL) return null;
-				days.push(`${nth > 0 ? "+" : ""}${nth}${code}`);
+				days.push(`${nth}${code}`);
 			} else days.push(code);
 		}
 		parts.push(`BYDAY=${days.join(",")}`);
@@ -296,7 +304,17 @@ export function jscalendarToRrule(rule: unknown, options: { eventZone?: string |
 	if (!addList("BYMONTHDAY", rule.byMonthDay, -31, 31)) return null;
 	if (!addList("BYYEARDAY", rule.byYearDay, -366, 366)) return null;
 	if (!addList("BYWEEKNO", rule.byWeekNo, -53, 53)) return null;
-	if (!addList("BYMONTH", rule.byMonth, 1, 12, false)) return null;
+	if (rule.byMonth !== undefined) {
+		if (!Array.isArray(rule.byMonth) || !rule.byMonth.length || rule.byMonth.length > MAX_LIST) return null;
+		const months: string[] = [];
+		for (const item of rule.byMonth) {
+			if (typeof item !== "string" || !/^\d{1,2}L?$/.test(item)) return null;
+			const month = Number(item.replace(/L$/, ""));
+			if (!Number.isInteger(month) || month < 1 || month > 13) return null;
+			months.push(item);
+		}
+		parts.push(`BYMONTH=${months.join(",")}`);
+	}
 	const setPos = rule.bySetPosition ?? rule.bySetPos;
 	if (!addList("BYSETPOS", setPos, -366, 366)) return null;
 	if (!addList("BYHOUR", rule.byHour, 0, 23, false)) return null;

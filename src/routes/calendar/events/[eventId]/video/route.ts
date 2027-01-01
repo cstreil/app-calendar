@@ -2,15 +2,19 @@ import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEvents, meetingLinks } from "@mailflare/plugin-sdk/host/db/schema";
-import { calendarEventColumns, calendarEventUid, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
-import { updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
+import { calendarEventColumns, calendarEventUid, calendarSchemaReady, calendarStoredSentUid, previousCalendarOutboxUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarSequenceGuardStatements, runCalendarBatch, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
+import { normalizeCalendarRecipients } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
+import { isUniqueConstraintError } from "@mailflare/plugin-sdk/host/lib/database-errors";
+import { isEmailAppOn } from "@mailflare/plugin-sdk/host/lib/apps/mail-app";
+import { readStoredAttendees } from "../../../../../system/lib/calendar/stored-attendees";
 import { appGate } from "@mailflare/plugin-sdk/host/lib/apps/gate";
 import { authorizeCalendarRequest, calendarKeyCanSendInvitations } from "@mailflare/plugin-sdk/host/lib/calendar/api-auth";
-import { sendToAttendees } from "../../../../../system/lib/calendar/invite-delivery";
 import { createCalendarInvitation } from "@mailflare/plugin-sdk/host/lib/calendar/utils";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
-import { sendEmail } from "@mailflare/plugin-sdk/host/lib/email/send";
 import { ensureMeetingLink, holdMeetingInvites } from "@mailflare/plugin-sdk/host/lib/meetings/service";
+import { planScheduling, deliverScheduling } from "../../../../../system/lib/calendar/scheduling";
+import type { SchedulingPlan, SchedulingRefusal } from "../../../../../system/lib/calendar/scheduling-types";
 import { MeetingError, withJoinLine } from "@mailflare/plugin-sdk/host/lib/meetings/utils";
 import { readJsonObject } from "@mailflare/plugin-sdk/host/lib/http/request";
 import type { CalendarEventRouteParams } from "../types";
@@ -40,18 +44,55 @@ async function postHandler(request: Request, { params }: CalendarEventRouteParam
 		return NextResponse.json({ error: cause.message, code: cause.code }, { status: cause.code === "provider_failed" ? 502 : 409 });
 	}
 	const description = withJoinLine(event.description, link.joinUrl);
-	await updateCalendarEvent(db, { id: event.id, userId: user.id }, { description }, { schemaReady: ready, existing: event });
-	let attendees: string[] = [];
-	try { attendees = (JSON.parse(event.attendees || "[]") as string[]).filter((address) => /^\S+@\S+\.\S+$/.test(address)); } catch { attendees = []; }
+	const attendees = normalizeCalendarRecipients(readStoredAttendees(event.attendees));
+	const baseUid = (await calendarStoredSentUid(db, user.id, event.id)) ?? (await previousCalendarOutboxUid(db, user.id, event.id)) ?? calendarEventUid(event);
 	const mailboxId = input.mailboxId ?? event.mailboxId;
+	const allowedMailboxIds = key?.mailboxIds ?? null;
+	const expectedSequence = event.eventSequence ?? 0;
 	let inviteErrors: string[] = [];
 	// Only invitations that were held back are sent here; ones already out are never sent twice.
+	let plan: SchedulingPlan | SchedulingRefusal | null = null;
 	if (meeting.invitesHeld && attendees.length && mailboxId && input.from) {
 		if (!calendarKeyCanSendInvitations(key, mailboxId)) return NextResponse.json({ error: "Sending invitations requires mail send permission for this mailbox" }, { status: 403 });
-		const file = createCalendarInvitation({ title: event.title, description, location: event.location, startsAt: event.startsAt, endsAt: event.endsAt, uid: calendarEventUid(event), allDay: event.allDay, timeZone: event.timeZone, organizer: input.from, attendees, sequence: 0, reminderMinutes: event.reminderMinutes, repeat: "none", repeatDays: [], repeatAnchorDay: null, repeatUntil: null, repeatInterval: 1, repeatWeekday: null, repeatWeek: null, excludedOccurrences: [], overrides: [] });
-		inviteErrors = await sendToAttendees(env, attendees, (to) => sendEmail(env, { userId: user.id, mailboxId, from: input.from!, to, subject: `Invitation: ${event.title}`, text: description || `You are invited to ${event.title}.`, attachments: [{ filename: "invite.ics", type: "text/calendar; charset=utf-8", content: file }] }));
+		const file = createCalendarInvitation({ title: event.title, description, location: event.location, startsAt: event.startsAt, endsAt: event.endsAt, uid: baseUid, exactUid: true, allDay: event.allDay, timeZone: event.timeZone, organizer: input.from, attendees, sequence: expectedSequence, reminderMinutes: event.reminderMinutes, repeat: "none", repeatDays: [], repeatAnchorDay: null, repeatUntil: null, repeatInterval: 1, repeatWeekday: null, repeatWeek: null, excludedOccurrences: [], overrides: [] });
+		plan = await planScheduling({
+			userId: user.id,
+			env,
+			sendSchedulingMessages: true,
+			allowedMailboxIds,
+			changes: [{
+				action: "create",
+				eventId: event.id,
+				before: null,
+				after: null,
+				messages: [{
+					eventId: event.id, uid: baseUid, method: "REQUEST", sequence: expectedSequence, recipients: attendees,
+					subject: `Invitation: ${event.title}`, text: description || `You are invited to ${event.title}.`,
+					ics: new TextDecoder().decode(file), mailboxId, fromAddress: input.from,
+				}],
+			}],
+			mailboxId,
+			from: input.from,
+		});
+		if (plan && !plan.ok) {
+			return NextResponse.json({ error: plan.setError.description ?? "The invitation could not be scheduled" }, { status: plan.setError.type === "forbidden" ? 403 : 422 });
+		}
 	}
-	if (meeting.invitesHeld && !inviteErrors.length) await holdMeetingInvites(env, user.id, meeting.requestId, false);
+	const statements: unknown[] = [];
+	if (typeof (db as unknown as { batch?: unknown }).batch === "function") statements.push(...calendarSequenceGuardStatements(db, user.id, event.id, expectedSequence));
+	await updateCalendarEvent(db, { id: event.id, userId: user.id }, { description }, { schemaReady: ready, existing: event, expectedSequence, batch: statements });
+	if (plan?.ok) statements.push(...plan.statements);
+	try {
+		await runCalendarBatch(db, statements);
+	} catch (error) {
+		if (isUniqueConstraintError(error)) return NextResponse.json({ error: "This event changed. Reload and try again." }, { status: 409 });
+		throw error;
+	}
+	if (plan?.ok) {
+		const delivered = await deliverScheduling(env, plan.planId, { allowedMailboxIds });
+		inviteErrors = delivered.failed.map((entry) => entry.recipient);
+	}
+	if (meeting.invitesHeld && !inviteErrors.length && (attendees.length === 0 || await isEmailAppOn(env))) await holdMeetingInvites(env, user.id, meeting.requestId, false);
 	return NextResponse.json({ meeting: { status: "ready", joinUrl: link.joinUrl }, ...(inviteErrors.length ? { inviteErrors } : {}) });
 }
 

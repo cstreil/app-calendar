@@ -4,7 +4,7 @@ import { parseCalendarRepeatDays, parseExcludedOccurrences } from "@mailflare/pl
 export { escapeIcsText, foldIcsLine };
 
 /** One edited occurrence (RECURRENCE-ID): replaces the rule occurrence at `occurrenceMs`, or adds an extra one when no rule occurrence has that start. */
-export type FeedOccurrenceOverride = { occurrenceMs: number; startsAt: Date; endsAt: Date };
+export type FeedOccurrenceOverride = { occurrenceMs: number; startsAt: Date; endsAt: Date; title?: string | null; description?: string | null; location?: string | null; ignoreExcluded?: boolean };
 
 export type FeedEvent = {
 	id: string;
@@ -137,18 +137,25 @@ export function buildCalendarFeed(events: FeedEvent[], options: { name: string; 
 	const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Mailflare//Calendar//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
 		`X-WR-CALNAME:${escapeIcsText(options.name)}`, "REFRESH-INTERVAL;VALUE=DURATION:PT1H", "X-PUBLISHED-TTL:PT1H"];
 	for (const event of events) {
-		lines.push(...buildVevent(event, { stamp }));
-		// PUBLISH stays VALARM-free and attendee-free: overrides carry only the replacement time.
-		const excluded = new Set(parseExcludedOccurrences(event.excludedOccurrences));
+		const eventOverrides = overrides?.get(event.id) ?? [];
+		// An override VEVENT stands in for the occurrence: its date leaves the master's EXDATEs, so every client
+		// expands the date exactly once (at the override's moved/renamed time).
+		const overridden = new Set(eventOverrides.map((override) => override.occurrenceMs));
+		const excluded = parseExcludedOccurrences(event.excludedOccurrences);
+		const masterEvent = overridden.size ? { ...event, excludedOccurrences: JSON.stringify(excluded.filter((at) => !overridden.has(at))) } : event;
+		lines.push(...buildVevent(masterEvent, { stamp }));
+		// PUBLISH stays VALARM-free and attendee-free: overrides carry only the replacement content.
 		const zone = eventZone(event);
 		const uid = event.uid ?? `${event.id}@mailflare`;
-		for (const override of overrides?.get(event.id) ?? []) {
-			if (excluded.has(override.occurrenceMs)) continue;
+		for (const override of eventOverrides) {
 			lines.push("BEGIN:VEVENT", `UID:${uid}`, `DTSTAMP:${stamp}`,
 				// The same TZID form as the master's DTSTART, so the RECURRENCE-ID pairs with its rule occurrence.
 				dateProperty("RECURRENCE-ID", new Date(override.occurrenceMs), zone, !!event.allDay),
 				dateProperty("DTSTART", override.startsAt, zone, !!event.allDay), dateProperty("DTEND", override.endsAt, zone, !!event.allDay),
-				`SUMMARY:${escapeIcsText(event.title)}`, "END:VEVENT");
+				`SUMMARY:${escapeIcsText(override.title ?? event.title)}`,
+				...(override.description ? [`DESCRIPTION:${escapeIcsText(override.description)}`] : []),
+				...(override.location ? [`LOCATION:${escapeIcsText(override.location)}`] : []),
+				"END:VEVENT");
 		}
 	}
 	lines.push("END:VCALENDAR");

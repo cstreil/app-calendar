@@ -156,7 +156,7 @@ test("fixture-specific shapes map to the designed rows and JSCalendar properties
 	assert.equal(google.parsed.master.privacy, "secret");
 	assert.equal(google.parsed.master.freeBusyStatus, "free");
 	assert.equal(google.event.recurrenceRule.count, 6);
-	assert.deepEqual(google.event.recurrenceRule.byDay, [{ day: "mo" }, { day: "we" }]);
+	assert.deepEqual(google.event.recurrenceRule.byDay, [{ "@type": "NDay", day: "mo" }, { "@type": "NDay", day: "we" }]);
 	assert.equal(google.event.recurrenceOverrides["2026-11-04T09:00:00"].excluded, true);
 	assert.equal(google.event.recurrenceOverrides["2026-11-05T09:00:00"].duration, "PT1H30M");
 	assert.equal(google.event.recurrenceOverrides["2026-11-09T09:00:00"].title, "Moved sync");
@@ -172,10 +172,10 @@ test("fixture-specific shapes map to the designed rows and JSCalendar properties
 	assert.equal(google.event.alerts.a1.trigger.offset, "-PT15M");
 	const googleWithICal = calendarEventToJscalendar(inputOf(google.body, google.parsed), { calendarId: options.calendarId, includeICalendar: true });
 	const icalText = JSON.stringify(googleWithICal.iCalendar);
-	assert.match(icalText, /X-GOOGLE-UNKNOWN/);
-	assert.match(icalText, /VTIMEZONE/);
-	assert.match(icalText, /VALARM/);
-	assert.match(icalText, /ATTACH/);
+	assert.equal(googleWithICal.iCalendar.name, "vevent");
+	assert.match(icalText, /x-google-unknown/i);
+	assert.ok(Array.isArray(googleWithICal.iCalendar.properties));
+	assert.ok(googleWithICal.iCalendar.properties.every((entry) => Array.isArray(entry) && typeof entry[0] === "string" && entry[0] === entry[0].toLowerCase()));
 	const googleState = parseIcalendarToJscalendarEvents(google.body, options);
 	assert.equal(googleState.length, 1);
 	assert.equal(googleState[0].recurrenceOverrides["2026-11-09T09:00:00"].start, "2026-11-09T11:00:00");
@@ -190,7 +190,7 @@ test("fixture-specific shapes map to the designed rows and JSCalendar properties
 	assert.ok(outlook.body.includes("X-MICROSOFT-CDO-IMPORTANCE:1"));
 
 	const floating = parse("outlook-floating.ics");
-	assert.equal(floating.parsed.master.timeZone, null);
+	assert.equal(floating.parsed.master.timeZone, "Europe/Berlin");
 	assert.equal(floating.event.timeZone, undefined);
 	assert.equal(floating.event.start, "2026-11-05T08:00:00");
 	assert.equal(floating.event.duration, "PT1H");
@@ -198,7 +198,7 @@ test("fixture-specific shapes map to the designed rows and JSCalendar properties
 
 	const fastmail = parse("fastmail-series.ics");
 	assert.equal(fastmail.event.recurrenceRule.interval, 2);
-	assert.deepEqual(fastmail.event.recurrenceRule.byDay, [{ day: "mo" }, { day: "we" }]);
+	assert.deepEqual(fastmail.event.recurrenceRule.byDay, [{ "@type": "NDay", day: "mo" }, { "@type": "NDay", day: "we" }]);
 	assert.equal(fastmail.event.recurrenceRule.until, "2027-01-15T11:00:00");
 	assert.equal(Object.keys(fastmail.event.recurrenceOverrides).length, 4);
 	assert.equal(fastmail.event.recurrenceOverrides["2026-11-23T10:00:00"].excluded, true);

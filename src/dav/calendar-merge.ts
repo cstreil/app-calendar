@@ -2,7 +2,8 @@ import { buildVevent, validTimeZone, type FeedEvent } from "../system/lib/calend
 import { escapeIcsText, formatIcsUtc } from "@mailflare/plugin-sdk/host/lib/calendar/ics";
 import { parseIcsDate } from "@mailflare/plugin-sdk/host/lib/calendar/invite";
 import { buildVtimezone } from "../system/lib/calendar/vtimezone";
-import { parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
+import { parseCalendarRepeatDays, parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
+import { expandRrule, parseRrule, repeatMatchesRule } from "@mailflare/plugin-sdk/host/lib/calendar/rrule";
 import {
 	firstRawProp, isRawComponent, isRawProp, makeRawComponent, makeRawProp, parseRawCalendar, rawChildren, rawPropFromText, rawProps,
 	serializeRawCalendar,
@@ -72,13 +73,41 @@ function generatedLines(row: EventRow, resource: CalendarResource, recurrenceId:
 	return buildVevent(feedRow(row, extra.overridden), { stamp: formatIcsUtc(row.updatedAt), recurrenceId, uid: resource.uid, fallbackZone: userZone });
 }
 
-function desiredProperties(row: EventRow, resource: CalendarResource, stored: RawIcsComponent | undefined, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }, eol: string): { uid: RawIcsProperty | null; recurrenceId: RawIcsComponent["items"][number] | null; desired: DesiredProps[]; attendees: RawIcsProperty[]; sequence: RawIcsProperty; keepRule: boolean } {
+/** Whether a client RRULE still describes exactly the row's repeat columns (so the client's COUNT or wording can be kept). */
+function storedRuleStillMatches(row: EventRow, storedRule: string, zone: string): boolean {
+	if (row.repeat === "none") return true;
+	if (row.repeat === "custom") return false;
+	const candidate = {
+		repeat: row.repeat as "daily" | "weekly" | "monthly" | "weekdays" | "yearly",
+		repeatDays: parseCalendarRepeatDays(row.repeatDays),
+		repeatAnchorDay: row.repeatAnchorDay,
+		repeatUntil: row.repeatUntil,
+		repeatInterval: row.repeatInterval,
+		repeatWeekday: row.repeatWeekday,
+		repeatWeek: row.repeatWeek,
+	};
+	if (repeatMatchesRule(storedRule, candidate, row.startsAt, zone)) return true;
+	// A COUNT rule stays COUNT even if an older row lost the one-second inclusive pad at the exclusive row bound.
+	const parsed = parseRrule(storedRule, zone);
+	if (!parsed || parsed.count === null || !row.repeatUntil) return false;
+	const far = new Date(row.startsAt.getTime() + 400 * 366 * 86_400_000);
+	const starts = expandRrule(parsed, row.startsAt, zone, row.startsAt, far, Math.min(parsed.count + 1, 500));
+	const last = starts[parsed.count - 1];
+	if (!last) return false;
+	const expected = last.getTime() + 1000;
+	if (Math.abs(row.repeatUntil.getTime() - expected) > 1000) return false;
+	return repeatMatchesRule(storedRule, { ...candidate, repeatUntil: new Date(expected) }, row.startsAt, zone);
+}
+
+function desiredProperties(row: EventRow, resource: CalendarResource, stored: RawIcsComponent | undefined, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }, eol: string): { uid: RawIcsProperty | null; recurrenceId: RawIcsComponent["items"][number] | null; desired: DesiredProps[]; attendees: RawIcsProperty[]; sequence: RawIcsProperty; keepRule: boolean; preserveExdate: boolean } {
 	const lines = generatedLines(row, resource, recurrenceId, userZone, extra);
-	const keepRule = row.repeat === "none" && !recurrenceId && !!stored && !!firstRawProp(stored, "RRULE");
+	const storedRule = !recurrenceId && stored ? firstRawProp(stored, "RRULE") : undefined;
+	const preserveExdate = !!storedRule && row.repeat === "none";
+	const keepRule = !!storedRule && (row.repeat === "none" || (row.repeat !== "custom" && storedRuleStillMatches(row, storedRule.value.trim().replace(/^RRULE:/i, ""), validTimeZone(row.timeZone) ?? userZone ?? "UTC")));
 	const parsed = lines.slice(1, -1).map((line) => rawPropFromText(line, eol));
 	const uid = parsed.find((prop) => prop.name === "UID") ?? null;
 	const recurrence = parsed.find((prop) => prop.name === "RECURRENCE-ID") ?? null;
-	const own = parsed.filter((prop) => MAPPED.has(prop.name) && prop.name !== "UID" && !(keepRule && prop.name === "EXDATE"));
+	const own = parsed.filter((prop) => MAPPED.has(prop.name) && prop.name !== "UID" && !(keepRule && prop.name === "RRULE") && !(preserveExdate && prop.name === "EXDATE"));
 	const grouped: DesiredProps[] = [];
 	const add = (name: string, props: RawIcsProperty[]) => {
 		if (!props.length) return;
@@ -94,6 +123,7 @@ function desiredProperties(row: EventRow, resource: CalendarResource, stored: Ra
 		attendees: attendeeProps(row, stored, eol),
 		sequence: rawPropFromText(`SEQUENCE:${extra.sequence}`, eol),
 		keepRule,
+		preserveExdate,
 	};
 }
 
@@ -187,8 +217,14 @@ function mergeEventComponent(stored: RawIcsComponent | undefined, row: EventRow,
 			}
 			continue;
 		}
-		if (info.keepRule && (name === "RRULE" || name === "EXDATE")) {
+		if (name === "RRULE" && info.keepRule) {
 			items.push(item);
+			inserted.add("RRULE");
+			continue;
+		}
+		if (name === "EXDATE" && info.preserveExdate) {
+			items.push(item);
+			inserted.add("EXDATE");
 			continue;
 		}
 		if (MAPPED.has(name)) {

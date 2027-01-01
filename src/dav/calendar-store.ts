@@ -1,6 +1,8 @@
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { calendarEvents, davCalendarObjects } from "@mailflare/plugin-sdk/host/db/schema";
+import { calendarEvents, calendarEventOverrides, davCalendarObjects } from "@mailflare/plugin-sdk/host/db/schema";
+import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
+import { parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
 import { OFF_CALENDAR_RESPONSES } from "@mailflare/plugin-sdk/host/lib/calendar/response-status";
 import { expandEvent, rruleEndedBefore } from "@mailflare/plugin-sdk/host/lib/calendar/rrule";
 import { etagFromSeq, newestSeqOf } from "@mailflare/plugin-sdk/host/lib/dav/changes";
@@ -8,7 +10,7 @@ import type { ListedRow } from "@mailflare/plugin-sdk/host/lib/dav/common";
 import { LIST_PAGE, MAX_LISTED } from "@mailflare/plugin-sdk/host/lib/dav/common";
 export { LIST_PAGE, MAX_LISTED };
 import { inviteEventId } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
-import { calendarEventColumns, calendarEventUid, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarEventUid, calendarSchemaReady, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { rowsHash } from "./calendar-merge";
 import { nativeResourceName, type CalendarResource, type EventRow } from "./calendar-render";
 
@@ -27,6 +29,13 @@ const OVERRIDE_CHUNK = 90;
 const visible = or(isNull(calendarEvents.responseStatus), notInArray(calendarEvents.responseStatus, [...OFF_CALENDAR_RESPONSES]));
 const isMaster = or(isNull(calendarEvents.davObjectId), eq(calendarEvents.davObjectId, calendarEvents.id));
 
+/** The existing schema probe doubles as the first-use UID backfill trigger, adding no extra query on the old schema. */
+async function readyFor(env: Env, userId: string, token?: object): Promise<boolean> {
+	const ready = await calendarSchemaReady(env);
+	if (ready) await ensureCalendarUidsForUser(env as CloudflareEnv, userId, { ready: true, ...(token ? { token } : {}) });
+	return ready;
+}
+
 const joined = (env: Env, ready: boolean) =>
 	getDb(env)
 		.select({ event: calendarEventColumns(ready), name: davCalendarObjects.name, uid: davCalendarObjects.uid, size: davCalendarObjects.size })
@@ -36,6 +45,51 @@ const joined = (env: Env, ready: boolean) =>
 type Joined = { event: EventRow; name: string | null; uid: string | null; size: number | null };
 
 const toResource = ({ event, name, uid, size }: Joined): CalendarResource => ({ id: event.id, name: name ?? nativeResourceName(event.id), uid: calendarEventUid(event, uid), master: event, overrides: [], size: size ?? undefined });
+
+type OccurrenceOverrideRow = typeof calendarEventOverrides.$inferSelect;
+
+/**
+ * A `calendar_event_overrides` row (a moved/renamed occurrence written by JMAP, mail or the web app) as a
+ * synthetic override row, so the same CalDAV renderer/merger that handles DAV override rows renders it as a
+ * RECURRENCE-ID VEVENT and removes its instant from the master's EXDATEs.
+ */
+function occurrenceOverrideRow(master: EventRow, row: OccurrenceOverrideRow): EventRow {
+	return {
+		...master,
+		id: row.id,
+		title: row.title ?? master.title,
+		description: row.description ?? master.description,
+		location: row.location ?? master.location,
+		startsAt: row.startsAt,
+		endsAt: row.endsAt,
+		timeZone: master.timeZone,
+		allDay: master.allDay,
+		repeat: "none",
+		rrule: null,
+		repeatDays: "[]",
+		repeatAnchorDay: null,
+		repeatUntil: null,
+		repeatInterval: 1,
+		repeatWeekday: null,
+		repeatWeek: null,
+		excludedOccurrences: "[]",
+		reminderMinutes: null,
+		lastRemindedStart: null,
+		recurrenceId: new Date(row.occurrenceMs),
+		davObjectId: null,
+		eventSequence: 0,
+		uid: null,
+		alerts: null,
+		inviteMessageId: null,
+		inviteSender: null,
+		inviteSequence: null,
+		inviteDtstamp: null,
+		isDraft: false,
+		useDefaultAlerts: false,
+		createdAt: row.createdAt,
+		updatedAt: row.updatedAt,
+	};
+}
 
 /** A response is cut into groups whose stored bodies add up to at most this many bytes (always at least one resource), so bodies never sit in memory together. */
 const CHUNK_BYTES = 8 * 1024 * 1024;
@@ -68,19 +122,46 @@ export async function calendarBytes(env: Env, userId: string): Promise<number> {
 /** Only masters made by a DAV client can have override rows. */
 export const isDavMaster = (resource: CalendarResource) => resource.master.davObjectId === resource.id;
 
-/** Attach override rows. Only masters made by a DAV client can have any (`dav_object_id = id`), so native events cost no query. */
-export async function withOverrides(env: Env, userId: string, resources: CalendarResource[]): Promise<CalendarResource[]> {
-	const ids = resources.filter(isDavMaster).map((resource) => resource.id);
-	if (!ids.length) return resources;
-	const ready = await calendarSchemaReady(env);
+/**
+ * Attach override rows. DAV-written masters (`dav_object_id = id`) carry their overrides in `calendar_events`;
+ * native masters (JMAP/web/mail) carry moved or renamed occurrences in `calendar_event_overrides`. Both become
+ * synthetic override rows so every CalDAV reader sees RECURRENCE-ID VEVENTs.
+ */
+export async function withOverrides(env: Env, userId: string, resources: CalendarResource[], token?: object): Promise<CalendarResource[]> {
+	if (!resources.length) return resources;
 	const byId = new Map(resources.map((resource) => [resource.id, resource]));
-	for (let i = 0; i < ids.length; i += OVERRIDE_CHUNK) {
+	const davIds = resources.filter(isDavMaster).map((resource) => resource.id);
+	const nativeIds = resources.filter((resource) => !isDavMaster(resource)).map((resource) => resource.id);
+	if (!davIds.length && !nativeIds.length) return resources;
+	const ready = await readyFor(env, userId, token);
+	for (let i = 0; i < davIds.length; i += OVERRIDE_CHUNK) {
 		const rows = await getDb(env)
 			.select(calendarEventColumns(ready))
 			.from(calendarEvents)
-			.where(and(eq(calendarEvents.userId, userId), isNotNull(calendarEvents.davObjectId), ne(calendarEvents.davObjectId, calendarEvents.id), inArray(calendarEvents.davObjectId, ids.slice(i, i + OVERRIDE_CHUNK))))
+			.where(and(eq(calendarEvents.userId, userId), isNotNull(calendarEvents.davObjectId), ne(calendarEvents.davObjectId, calendarEvents.id), inArray(calendarEvents.davObjectId, davIds.slice(i, i + OVERRIDE_CHUNK))))
 			.orderBy(asc(calendarEvents.startsAt));
 		for (const row of rows as unknown as EventRow[]) byId.get(row.davObjectId as string)?.overrides.push(row);
+	}
+	if (nativeIds.length) {
+		for (let i = 0; i < nativeIds.length; i += OVERRIDE_CHUNK) {
+			let rows: OccurrenceOverrideRow[] = [];
+			try {
+				rows = await getDb(env)
+					.select()
+					.from(calendarEventOverrides)
+					.where(inArray(calendarEventOverrides.eventId, nativeIds.slice(i, i + OVERRIDE_CHUNK)))
+					.orderBy(asc(calendarEventOverrides.startsAt));
+			} catch (error) {
+				if (!isMissingTableError(error)) throw error;
+				return resources;
+			}
+			for (const row of rows) {
+				const resource = byId.get(row.eventId);
+				if (!resource) continue;
+				if (resource.overrides.some((existing) => existing.recurrenceId?.getTime() === row.occurrenceMs)) continue;
+				resource.overrides.push(occurrenceOverrideRow(resource.master, row));
+			}
+		}
 	}
 	return resources;
 }
@@ -111,14 +192,15 @@ export function releaseStored(resources: CalendarResource[]): void {
  * The visible resources behind a set of href names, in one query per chunk (`bodies` false: without the stored bodies, which the caller loads with `withStored` in planned chunks). A name only matches the resource that
  * is served under exactly that name: `<id>.ics` for a native event, the stored name for a DAV-created one.
  */
-export async function loadCalendarByNames(env: Env, userId: string, names: string[], bodies = true): Promise<CalendarResource[]> {
+export async function loadCalendarByNames(env: Env, userId: string, names: string[], bodies = true, token?: object): Promise<CalendarResource[]> {
 	if (!names.length) return [];
 	const wanted = new Set(names);
-	const ready = await calendarSchemaReady(env);
+	const callToken = token ?? {};
+	const ready = await readyFor(env, userId, callToken);
 	const rows = await joined(env, ready)
 		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, or(inArray(calendarEvents.id, names.map((name) => name.replace(/\.ics$/, ""))), inArray(davCalendarObjects.name, names))))
 		.orderBy(asc(calendarEvents.id));
-	const resources = await withOverrides(env, userId, rows.map((row) => toResource(row as unknown as Joined)).filter((resource) => wanted.has(resource.name)));
+	const resources = await withOverrides(env, userId, rows.map((row) => toResource(row as unknown as Joined)).filter((resource) => wanted.has(resource.name)), callToken);
 	return bodies ? withStored(env, userId, resources) : resources;
 }
 
@@ -126,15 +208,15 @@ export async function loadCalendarByNames(env: Env, userId: string, names: strin
  * The resource served under a name whether or not it is visible: a PUT onto the name of a hidden (cancelled, declined)
  * resource replaces it, and DELETE removes it. Without the stored body and overrides: a write replaces both.
  */
-export async function findCalendarByName(env: Env, userId: string, name: string): Promise<CalendarResource | undefined> {
-	const ready = await calendarSchemaReady(env);
+export async function findCalendarByName(env: Env, userId: string, name: string, token?: object): Promise<CalendarResource | undefined> {
+	const ready = await readyFor(env, userId, token);
 	const rows = await joined(env, ready).where(and(eq(calendarEvents.userId, userId), isMaster, or(eq(davCalendarObjects.name, name), eq(calendarEvents.id, name.replace(/\.ics$/, "")))));
 	return rows.map((row) => toResource(row as unknown as Joined)).find((resource) => resource.name === name);
 }
 
 /** Another resource of this user that already has this UID (a stored UID, an invitation row's UID or `<id>@mailflare` of a native event), hidden ones included. */
-export async function findUidConflict(env: Env, userId: string, uid: string, exceptId: string | null): Promise<CalendarResource | undefined> {
-	const ready = await calendarSchemaReady(env);
+export async function findUidConflict(env: Env, userId: string, uid: string, exceptId: string | null, token?: object): Promise<CalendarResource | undefined> {
+	const ready = await readyFor(env, userId, token);
 	const invitedId = await inviteEventId(userId, uid);
 	const rows = await joined(env, ready).where(and(
 		eq(calendarEvents.userId, userId), isMaster,
@@ -145,8 +227,8 @@ export async function findUidConflict(env: Env, userId: string, uid: string, exc
 }
 
 /** Visible resources in id order after `after`, one more than `limit` so the caller can tell it was cut. Without overrides: `withOverrides` adds them to the rows that need them. */
-export async function listCalendar(env: Env, userId: string, limit: number, where?: ReturnType<typeof and>, after?: string): Promise<CalendarResource[]> {
-	const ready = await calendarSchemaReady(env);
+export async function listCalendar(env: Env, userId: string, limit: number, where?: ReturnType<typeof and>, after?: string, token?: object): Promise<CalendarResource[]> {
+	const ready = await readyFor(env, userId, token);
 	const rows = await joined(env, ready)
 		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, where, after === undefined ? undefined : gt(calendarEvents.id, after)))
 		.orderBy(asc(calendarEvents.id))
@@ -183,8 +265,13 @@ export const matchesUid = (uid: string, ready = false) =>
 export function occursInRange(resource: CalendarResource, start: Date, end: Date): { match: boolean; exhausted: boolean } {
 	const overlaps = (at: number, duration: number) => (duration === 0 ? at >= start.getTime() && at < end.getTime() : at < end.getTime() && at + duration > start.getTime());
 	const duration = resource.master.endsAt.getTime() - resource.master.startsAt.getTime();
+	// An override stands in for its rule occurrence: exclude those instants from the master walk and test the overrides.
+	const overridden = new Set(resource.overrides.flatMap((row) => (row.recurrenceId ? [row.recurrenceId.getTime()] : [])));
+	const excluded = new Set(parseExcludedOccurrences(resource.master.excludedOccurrences));
+	for (const at of overridden) excluded.add(at);
+	const master = overridden.size ? { ...resource.master, excludedOccurrences: JSON.stringify([...excluded].sort((a, b) => a - b)) } : resource.master;
 	// Two results are enough: only an occurrence ending exactly at `start` can sit in the window without overlapping it.
-	const { starts, exhausted } = expandEvent(resource.master, new Date(start.getTime() - duration), end, 2);
+	const { starts, exhausted } = expandEvent(master, new Date(start.getTime() - duration), end, 2);
 	if (starts.some((at) => overlaps(at.getTime(), duration))) return { match: true, exhausted: false };
 	for (const row of resource.overrides) if (overlaps(row.startsAt.getTime(), row.endsAt.getTime() - row.startsAt.getTime())) return { match: true, exhausted: false };
 	return { match: false, exhausted };

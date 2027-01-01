@@ -7,7 +7,7 @@ import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { normalizeTimeZone, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { listEventOverrides } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
-import { calendarEventColumns, calendarSchemaReady, defaultCalendarUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarSchemaReady, defaultCalendarUid, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { insertCalendarEvent, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { chunkIds } from "../system/lib/calendar/chunks";
 import { DEFAULT_REPEAT_DAYS, normalizeCalendarRepeatDays, normalizeRepeatInterval, normalizeRepeatWeek, normalizeRepeatWeekday, parseCalendarOccurrenceId } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
@@ -68,13 +68,13 @@ async function eventsInRange(context: CalendarToolContext, from: Date, to: Date)
 
 /** Overrides for a batch of series in one query; the expanders union them with the rule occurrences. */
 async function overridesForEvents(db: ReturnType<typeof getDb>, ids: string[]) {
-	const map = new Map<string, Array<{ occurrenceMs: number; startsAt: Date; endsAt: Date }>>();
+	const map = new Map<string, Array<{ occurrenceMs: number; startsAt: Date; endsAt: Date; title?: string | null; description?: string | null; location?: string | null }>>();
 	if (!ids.length) return map;
 	for (const chunk of chunkIds(ids)) {
 		const rows = await db.select().from(calendarEventOverrides).where(inArray(calendarEventOverrides.eventId, chunk));
 		for (const row of rows) {
 			const list = map.get(row.eventId) ?? [];
-			list.push({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt });
+			list.push({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt, title: row.title, description: row.description, location: row.location });
 			map.set(row.eventId, list);
 		}
 	}
@@ -83,6 +83,7 @@ async function overridesForEvents(db: ReturnType<typeof getDb>, ids: string[]) {
 
 export async function runCalendarTool(context: CalendarToolContext, name: CalendarToolName, rawInput: unknown): Promise<unknown> {
 	if (!context.user.calendarEnabled) throw new Error("Calendar is disabled for this account");
+	await ensureCalendarUidsForUser(context.env, context.user.id, { token: context });
 	const input = calendarToolSchemas[name].parse(rawInput) as Record<string, unknown>;
 	const db = getDb(context.env);
 	// Editing or deleting events (and, in chat, creating one) is only proposed; the user approves it in the app.
@@ -125,7 +126,7 @@ export async function runCalendarTool(context: CalendarToolContext, name: Calend
 		if (!event) throw new Error("Event not found");
 		if (!occurrence) return { event };
 		const stored = await listEventOverrides(db, event.id);
-		const overrides = stored.length ? new Map([[event.id, stored.map((row) => ({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt }))]]) : undefined;
+		const overrides = stored.length ? new Map([[event.id, stored.map((row) => ({ occurrenceMs: row.occurrenceMs, startsAt: row.startsAt, endsAt: row.endsAt, title: row.title, description: row.description, location: row.location }))]]) : undefined;
 		const found = expandToolEvents([event], occurrence.startsAt, new Date(occurrence.startsAt.getTime() + 1), 500, overrides).find((item) => item.id === input.eventId);
 		if (!found) throw new Error("Occurrence not found");
 		return { event: found };
