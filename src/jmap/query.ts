@@ -1,6 +1,6 @@
 import { and, eq, isNotNull, ne, sql } from "drizzle-orm";
 import type { JmapAreaContext, JmapMethodResult } from "@mailflare/plugin-sdk/host/lib/jmap/area";
-import { calendarEventColumns, type CalendarEventRow } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarMultipleReady, type CalendarEventRow } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { expandEvent, parseRrule } from "@mailflare/plugin-sdk/host/lib/calendar/rrule";
 import { calendarEventOverrides, calendarEvents, davCalendarObjects } from "@mailflare/plugin-sdk/host/db/schema";
 import { dateFromZonedFields, normalizeTimeZone, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
@@ -108,8 +108,9 @@ function filterNeedsOverrides(filter: FilterNode | null): boolean {
 }
 
 async function loadQueryData(ctx: JmapAreaContext, needsOverrides: boolean): Promise<QueryData[]> {
+	const multipleReady = await calendarMultipleReady(ctx.db);
 	const selected = await ctx.db
-		.select({ ...calendarEventColumns(true), objectUid: davCalendarObjects.uid })
+		.select({ ...calendarEventColumns(true, multipleReady), objectUid: davCalendarObjects.uid })
 		.from(calendarEvents)
 		.leftJoin(davCalendarObjects, eq(davCalendarObjects.id, calendarEvents.id))
 		.where(and(eq(calendarEvents.userId, ctx.userId), isCalendarMaster));
@@ -134,7 +135,7 @@ async function loadQueryData(ctx: JmapAreaContext, needsOverrides: boolean): Pro
 			occurrenceByEvent.set(row.eventId, list);
 		}
 		const davs = await ctx.db
-			.select(calendarEventColumns(true))
+			.select(calendarEventColumns(true, multipleReady))
 			.from(calendarEvents)
 			.where(and(eq(calendarEvents.userId, ctx.userId), isNotNull(calendarEvents.davObjectId), ne(calendarEvents.davObjectId, calendarEvents.id)));
 		for (const row of davs as unknown as CalendarEventRow[]) {

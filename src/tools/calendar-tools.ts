@@ -7,7 +7,7 @@ import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { normalizeTimeZone, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { listEventOverrides } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
-import { calendarEventColumns, calendarSchemaReady, defaultCalendarUid, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarMultipleReady, calendarSchemaReady, defaultCalendarUid, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { insertCalendarEvent, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { chunkIds } from "../system/lib/calendar/chunks";
 import { DEFAULT_REPEAT_DAYS, normalizeCalendarRepeatDays, normalizeRepeatInterval, normalizeRepeatWeek, normalizeRepeatWeekday, parseCalendarOccurrenceId } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
@@ -63,7 +63,8 @@ function dates(start: string, end: string) {
 
 async function eventsInRange(context: CalendarToolContext, from: Date, to: Date) {
 	const ready = await calendarSchemaReady(context.env);
-	return getDb(context.env).select(calendarEventColumns(ready)).from(calendarEvents).where(and(eq(calendarEvents.userId, context.user.id), lt(calendarEvents.startsAt, to), or(gte(calendarEvents.endsAt, from), ne(calendarEvents.repeat, "none")))) as unknown as Promise<(typeof calendarEvents.$inferSelect)[]>;
+	const multipleReady = ready && await calendarMultipleReady(context.env);
+	return getDb(context.env).select(calendarEventColumns(ready, multipleReady)).from(calendarEvents).where(and(eq(calendarEvents.userId, context.user.id), lt(calendarEvents.startsAt, to), or(gte(calendarEvents.endsAt, from), ne(calendarEvents.repeat, "none")))) as unknown as Promise<(typeof calendarEvents.$inferSelect)[]>;
 }
 
 /** Overrides for a batch of series in one query; the expanders union them with the rule occurrences. */
@@ -122,7 +123,8 @@ export async function runCalendarTool(context: CalendarToolContext, name: Calend
 	if (name === "get_event") {
 		const occurrence = parseCalendarOccurrenceId(input.eventId as string);
 		const ready = await calendarSchemaReady(context.env);
-		const [event] = await db.select(calendarEventColumns(ready)).from(calendarEvents).where(and(eq(calendarEvents.userId, context.user.id), eq(calendarEvents.id, occurrence?.seriesId ?? input.eventId as string))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
+		const multipleReady = ready && await calendarMultipleReady(context.env);
+		const [event] = await db.select(calendarEventColumns(ready, multipleReady)).from(calendarEvents).where(and(eq(calendarEvents.userId, context.user.id), eq(calendarEvents.id, occurrence?.seriesId ?? input.eventId as string))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
 		if (!event) throw new Error("Event not found");
 		if (!occurrence) return { event };
 		const stored = await listEventOverrides(db, event.id);
@@ -156,7 +158,8 @@ export async function runCalendarTool(context: CalendarToolContext, name: Calend
 		const ids = updates.map((item) => item.eventId);
 		if (new Set(ids).size !== ids.length || ids.some((value) => parseCalendarOccurrenceId(value))) throw new Error("Use unique series IDs for updates");
 		const ready = await calendarSchemaReady(context.env);
-		const existing = await Promise.all(ids.map(async (eventId) => (await db.select(calendarEventColumns(ready)).from(calendarEvents).where(and(eq(calendarEvents.id, eventId), eq(calendarEvents.userId, context.user.id))).limit(1))[0] as typeof calendarEvents.$inferSelect | undefined));
+		const multipleReady = ready && await calendarMultipleReady(context.env);
+		const existing = await Promise.all(ids.map(async (eventId) => (await db.select(calendarEventColumns(ready, multipleReady)).from(calendarEvents).where(and(eq(calendarEvents.id, eventId), eq(calendarEvents.userId, context.user.id))).limit(1))[0] as typeof calendarEvents.$inferSelect | undefined));
 		if (existing.some((row) => !row)) throw new Error("Event not found");
 		for (const [index, item] of updates.entries()) {
 			const row = existing[index]!;

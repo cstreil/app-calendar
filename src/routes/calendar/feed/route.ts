@@ -2,7 +2,7 @@ import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEventOverrides, calendarEvents, davCalendarObjects } from "@mailflare/plugin-sdk/host/db/schema";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
-import { calendarEventColumns, calendarEventUid, calendarSchemaReady, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarEventUid, calendarMultipleReady, calendarSchemaReady, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { authenticateApiKeyValue } from "@mailflare/plugin-sdk/host/lib/api/key-auth";
 import { calendarAccessError } from "@mailflare/plugin-sdk/host/lib/calendar/api-auth";
 import { buildCalendarFeed, type FeedOccurrenceOverride } from "../../../system/lib/calendar/feed";
@@ -27,8 +27,9 @@ async function getHandler(request: Request) {
 	await ensureCalendarUidsForUser(env, key.user.id, { token: request });
 	const db = getDb(env);
 	const ready = await calendarSchemaReady(env);
+	const multipleReady = ready && await calendarMultipleReady(env);
 	const rows = await db
-		.select({ event: calendarEventColumns(ready), objectUid: davCalendarObjects.uid })
+		.select({ event: calendarEventColumns(ready, multipleReady), objectUid: davCalendarObjects.uid })
 		.from(calendarEvents)
 		.leftJoin(davCalendarObjects, eq(davCalendarObjects.id, calendarEvents.id))
 		.where(and(eq(calendarEvents.userId, key.user.id), or(isNull(calendarEvents.davObjectId), eq(calendarEvents.davObjectId, calendarEvents.id))))
@@ -54,7 +55,7 @@ async function getHandler(request: Request) {
 		// CalDAV override rows (dav_object_id pointing at the series master) are part of the master's
 		// resource body, not standalone events: fold them into RECURRENCE-ID VEVENTs of the master.
 		const davRows = await db
-			.select({ event: calendarEventColumns(ready) })
+			.select({ event: calendarEventColumns(ready, multipleReady) })
 			.from(calendarEvents)
 			.where(and(eq(calendarEvents.userId, key.user.id), isNotNull(calendarEvents.davObjectId)))
 			.orderBy(calendarEvents.startsAt);

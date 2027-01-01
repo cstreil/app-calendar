@@ -1,16 +1,16 @@
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql } from "drizzle-orm";
 import type { AppDatabase } from "@mailflare/plugin-sdk/host/db";
 import { calendarEventOverrides, calendarEvents, calendarOccurrenceResponses, davCalendarObjects, davChanges, davSyncState, users } from "@mailflare/plugin-sdk/host/db/schema";
 import { ensureSyncState } from "@mailflare/plugin-sdk/host/lib/dav/changes";
 import { MAX_CALENDAR_BYTES } from "@mailflare/plugin-sdk/host/lib/dav/writes";
 import { isMissingTableError, isUniqueConstraintError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
-import { formatAreaState, parseAreaState, readAreaState, type AreaChanges, type AreaState } from "@mailflare/plugin-sdk/host/lib/jmap/changes";
+import { collectionKeyCondition, formatAreaState, parseAreaState, readAreaState, type AreaChanges, type AreaState } from "@mailflare/plugin-sdk/host/lib/jmap/changes";
 import type { JmapAreaContext, JmapMethodResult } from "@mailflare/plugin-sdk/host/lib/jmap/area";
 import { listOwnAddresses } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
 import { calendarEventIsOrigin } from "@mailflare/plugin-sdk/host/lib/calendar/origin";
-import { calendarEventColumns, calendarEventUid, calendarRowsHash, calendarSchemaReady, ensureCalendarUidsForUser, findCalendarUidConflict, type CalendarEventRow } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
-import { calendarSequenceGuardStatements } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
+import { calendarEventColumns, calendarEventUid, calendarEventsWriteTable, calendarMultipleReady, calendarRowsHash, calendarSchemaReady, ensureCalendarUidsForUser, findCalendarUidConflict, type CalendarEventRow } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarSequenceGuardStatements, withCalendarSchemaColumns } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { isValidTimeZone, normalizeTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { applyCalendarEventPatch, calendarEventToJscalendar, createCalendarEventState, MAX_CALENDAR_EVENT_BYTES } from "../system/lib/calendar/jscalendar";
 import { decideCalendarBody } from "../dav/calendar-merge";
@@ -212,10 +212,11 @@ export type CalendarEventBundle = {
 export async function loadCalendarMastersByIds(ctx: JmapAreaContext, ids: string[]): Promise<Map<string, CalendarEventRow>> {
 	const found = new Map<string, CalendarEventRow>();
 	const unique = [...new Set(ids)];
+	const multipleReady = await calendarMultipleReady(ctx.db);
 	for (let offset = 0; offset < unique.length; offset += 80) {
 		const chunk = unique.slice(offset, offset + 80);
 		const rows = await ctx.db
-			.select(calendarEventColumns(true))
+			.select(calendarEventColumns(true, multipleReady))
 			.from(calendarEvents)
 			.where(and(eq(calendarEvents.userId, ctx.userId), isCalendarMaster, inArray(calendarEvents.id, chunk)));
 		for (const row of rows as unknown as CalendarEventRow[]) found.set(row.id, row);
@@ -232,6 +233,7 @@ export async function loadCalendarEventBundles(
 	const byId = new Map<string, CalendarEventBundle>();
 	if (!rows.length) return byId;
 	const masterIds = rows.map((row) => row.id);
+	const multipleReady = await calendarMultipleReady(ctx.db);
 	const davByMaster = new Map<string, CalendarEventRow[]>();
 	const occByEvent = new Map<string, NonNullable<CalendarEventInput["occurrenceOverrides"]>>();
 	const respByEvent = new Map<string, NonNullable<CalendarEventInput["occurrenceResponses"]>>();
@@ -240,7 +242,7 @@ export async function loadCalendarEventBundles(
 		const chunk = masterIds.slice(offset, offset + 80);
 		const [davRows, occRows, respRows, objectRows] = await Promise.all([
 			ctx.db
-				.select(calendarEventColumns(true))
+				.select(calendarEventColumns(true, multipleReady))
 				.from(calendarEvents)
 				.where(and(eq(calendarEvents.userId, ctx.userId), isNotNull(calendarEvents.davObjectId), ne(calendarEvents.davObjectId, calendarEvents.id), inArray(calendarEvents.davObjectId, chunk)))
 				.orderBy(asc(calendarEvents.startsAt)),
@@ -411,8 +413,9 @@ export async function calendarEventGet(ctx: JmapAreaContext, args: Record<string
 	let rows: CalendarEventRow[] = [];
 	const notFound: string[] = [];
 	if (requestedIds === null) {
+		const multipleReady = await calendarMultipleReady(ctx.db);
 		const found = await ctx.db
-			.select(calendarEventColumns(true))
+			.select(calendarEventColumns(true, multipleReady))
 			.from(calendarEvents)
 			.where(and(eq(calendarEvents.userId, ctx.userId), isCalendarMaster))
 			.orderBy(asc(calendarEvents.startsAt), asc(calendarEvents.id))
@@ -491,7 +494,7 @@ export async function calendarObjectChanges(
 		if (parsed.epoch !== sync.epoch || parsed.seq < sync.floor) return "cannotCalculateChanges";
 		const family = filter === "notifications"
 			? sql`substr(${davChanges.objectKey}, 1, 4) = 'ntf_'`
-			: and(ne(davChanges.objectKey, collectionId), sql`substr(${davChanges.objectKey}, 1, 4) <> 'ntf_'`);
+			: and(not(collectionKeyCondition("calendars", collectionId)), sql`substr(${davChanges.objectKey}, 1, 4) <> 'ntf_'`);
 		// Read the newest seq before the rows and bound the row query by it: a write landing between the
 		// two reads is then never hidden inside newState while missing from the lists.
 		const latest = await calendarNewestSeq(ctx.db, collectionId, sync.floor);
@@ -679,7 +682,7 @@ function rowWriteValues(master: JscalendarRow, options: { updatedAt: Date; uid?:
 	return values;
 }
 
-function davOverrideInsert(row: JscalendarRow, master: JscalendarRow, userId: string, now: Date): typeof calendarEvents.$inferInsert {
+function davOverrideInsert(row: JscalendarRow, master: JscalendarRow, userId: string, now: Date, multipleReady = false): typeof calendarEvents.$inferInsert {
 	return {
 		id: row.id,
 		userId,
@@ -723,6 +726,7 @@ function davOverrideInsert(row: JscalendarRow, master: JscalendarRow, userId: st
 		isDraft: false,
 		useDefaultAlerts: false,
 		extra: row.extra ?? null,
+		...(multipleReady ? { calendarId: master.calendarId ?? null, useCalendarColor: master.useCalendarColor ?? true } : {}),
 		createdAt: toDate(row.createdAt) ?? now,
 		updatedAt: toDate(row.updatedAt) ?? now,
 	} as typeof calendarEvents.$inferInsert;
@@ -1121,6 +1125,8 @@ function createCandidateWithSequence(
 
 async function statementsForCandidate(ctx: JmapAreaContext, candidate: Candidate, now: Date): Promise<unknown[]> {
 	const db = ctx.db;
+	const multipleReady = await calendarMultipleReady(ctx.db);
+	const writeTable = calendarEventsWriteTable(true, multipleReady);
 	const statements: unknown[] = [];
 	if (candidate.kind === "destroy") {
 		const masterId = candidate.bundle.row.id;
@@ -1134,18 +1140,19 @@ async function statementsForCandidate(ctx: JmapAreaContext, candidate: Candidate
 	const bytes = candidate.bodyBytes;
 	if (candidate.kind === "create") {
 		const uid = candidate.event.uid ?? state.uid;
-		const insertValues = {
+		const insertValues = withCalendarSchemaColumns({
 			...rowWriteValues(master, { updatedAt: now, uid }),
 			id: candidate.eventId,
 			userId: ctx.userId,
 			mailboxId: master.mailboxId ?? null,
 			recurrenceId: null,
 			davObjectId: null,
+			...(multipleReady ? { calendarId: null, useCalendarColor: !hasOwn(candidate.input, "color") } : {}),
 			createdAt: now,
-		};
-		statements.push(db.insert(calendarEvents).values(insertValues as typeof calendarEvents.$inferInsert));
+		}, true, multipleReady);
+		statements.push(db.insert(writeTable).values(insertValues as typeof calendarEvents.$inferInsert));
 		const davRows = (state.davOverrides ?? []).filter((row) => toDate(row.recurrenceId) !== null);
-		if (davRows.length) statements.push(...insertChunked(db, calendarEvents, davRows.map((row) => davOverrideInsert(row, master, ctx.userId, now)), 34));
+		if (davRows.length) statements.push(...insertChunked(db, writeTable, davRows.map((row) => davOverrideInsert(row, master, ctx.userId, now, multipleReady)), 34));
 		const occRows = (state.occurrenceOverrides ?? []).map((row) => ({
 			id: row.id,
 			eventId: candidate.eventId,
@@ -1210,7 +1217,11 @@ async function statementsForCandidate(ctx: JmapAreaContext, candidate: Candidate
 		updatedAt: now,
 		uid: existing.uid ? existing.uid : undefined,
 		lastRemindedStart: patchTouchesAlerts(candidate.patch) ? null : master.lastRemindedStart ?? existing.lastRemindedStart ?? null,
-	});
+	}) as Record<string, unknown>;
+	if (multipleReady && Object.keys(candidate.patch).some((key) => key === "color" || key === "/color")) {
+		const patchedColor = topPatchValue(candidate.patch, "color");
+		values.useCalendarColor = patchedColor === null || patchedColor === undefined;
+	}
 	statements.push(db.update(calendarEvents).set(values as Partial<typeof calendarEvents.$inferInsert>).where(and(
 		eq(calendarEvents.id, existing.id),
 		eq(calendarEvents.userId, ctx.userId),
@@ -1223,7 +1234,7 @@ async function statementsForCandidate(ctx: JmapAreaContext, candidate: Candidate
 		statements.push(db.delete(calendarEvents).where(and(eq(calendarEvents.userId, ctx.userId), eq(calendarEvents.davObjectId, existing.id), ne(calendarEvents.id, existing.id))));
 		statements.push(db.delete(calendarEventOverrides).where(eq(calendarEventOverrides.eventId, existing.id)));
 		statements.push(db.delete(calendarOccurrenceResponses).where(and(eq(calendarOccurrenceResponses.eventId, existing.id), gt(calendarOccurrenceResponses.occurrenceMs, 0))));
-		if (davRows.length) statements.push(...insertChunked(db, calendarEvents, davRows.map((row) => davOverrideInsert(row, master, ctx.userId, now)), 34));
+		if (davRows.length) statements.push(...insertChunked(db, writeTable, davRows.map((row) => davOverrideInsert(row, master, ctx.userId, now, multipleReady)), 34));
 		const occRows = (state.occurrenceOverrides ?? []).map((row) => ({
 			id: row.id,
 			eventId: existing.id,

@@ -224,6 +224,9 @@ export type CalendarEventRow = {
 	isDraft?: boolean | null;
 	useDefaultAlerts?: boolean | null;
 	extra?: string | null;
+	/** Multiple calendars: collection id (null = base) and whether the event uses its calendar's colour. */
+	calendarId?: string | null;
+	useCalendarColor?: boolean;
 };
 
 /** One calendar_event_overrides row (a moved occurrence or an RDATE extra occurrence). */

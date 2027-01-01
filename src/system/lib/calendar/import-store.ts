@@ -5,8 +5,9 @@ import { RequestBodyTooLargeError } from "@mailflare/plugin-sdk/host/lib/http/er
 import { parseIcsEventGroup } from "@mailflare/plugin-sdk/host/lib/calendar/ics-import";
 import type { CalendarImportSummary, PlannedGroup } from "@mailflare/plugin-sdk/host/lib/calendar/import-store-types";
 import { parseInvite } from "@mailflare/plugin-sdk/host/lib/calendar/invite";
-import { buildParticipantsJson, calendarEventsWriteTable, calendarRowsHash, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
-import { stripNewCalendarColumns } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
+import { buildParticipantsJson, calendarEventsWriteTable, calendarRowsHash, calendarMultipleReady, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { storedCalendarIdForWrite } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
+import { withCalendarSchemaColumns } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { parseRawCalendar, serializeRawCalendar } from "./jscalendar-ical";
 import { candidateIds, chunk, MAX_REQUEST_EVENTS, planCalendarImportRows, planGroupIds, ROWS_PER_INSERT, SELECT_CHUNK, STATEMENTS_PER_BATCH } from "@mailflare/plugin-sdk/host/lib/calendar/import-store-utils";
 
@@ -30,6 +31,8 @@ export type CalendarImportInput = {
 	color: string;
 	reminders: boolean;
 	skipDeclined: boolean;
+	/** Target calendar: undefined = the default calendar, null = the base calendar, else one of the user's calendars. */
+	calendarId?: string | null;
 	/** The VEVENT blocks of one UID each. */
 	groups: string[];
 };
@@ -67,6 +70,8 @@ export async function importCalendarGroups(db: AppDatabase, input: CalendarImpor
 		planned.push({ group, ids: await planGroupIds(input.userId, group) });
 	}
 	const ready = await calendarSchemaReady(db);
+	const multipleReady = ready && await calendarMultipleReady(db);
+	const targetCalendarId = multipleReady ? await storedCalendarIdForWrite(db, input.userId, input.calendarId) : null;
 	const existing = new Set<string>();
 	for (const ids of chunk(candidateIds(planned), SELECT_CHUNK)) {
 		const found = await db.select({ id: calendarEvents.id }).from(calendarEvents).where(and(eq(calendarEvents.userId, input.userId), inArray(calendarEvents.id, ids)));
@@ -83,6 +88,12 @@ export async function importCalendarGroups(db: AppDatabase, input: CalendarImpor
 		for (const row of objects) if (row.uid) existingUids.add(row.uid);
 	}
 	const plan = planCalendarImportRows(planned, existing, input.userId, input.color, existingUids);
+	if (multipleReady) {
+		for (const row of plan.rows) {
+			row.calendarId = targetCalendarId;
+			row.useCalendarColor = false;
+		}
+	}
 	// Fill organizer/participants from the raw VEVENT where we can, on the series base row only.
 	if (ready) {
 		for (const { group, ids } of planned) {
@@ -105,9 +116,9 @@ export async function importCalendarGroups(db: AppDatabase, input: CalendarImpor
 			holder.participants = buildParticipantsJson({ organizer, organizerName, attendees, attendeeResponses: null });
 		}
 	}
-	const insertRows = plan.rows.map((row) => ready ? row : stripNewCalendarColumns(row)) as typeof calendarEvents.$inferInsert[];
+	const insertRows = plan.rows.map((row) => withCalendarSchemaColumns(row, ready, multipleReady)) as typeof calendarEvents.$inferInsert[];
 	const now = new Date();
-	const statements: unknown[] = chunk(insertRows, ROWS_PER_INSERT).map((rows) => db.insert(calendarEventsWriteTable(ready)).values(rows).onConflictDoNothing());
+	const statements: unknown[] = chunk(insertRows, ROWS_PER_INSERT).map((rows) => db.insert(calendarEventsWriteTable(ready, multipleReady)).values(rows).onConflictDoNothing());
 	// Raw bodies of the rows actually inserted (one per imported UID group).
 	const objects: typeof davCalendarObjects.$inferInsert[] = [];
 	for (const { group, ids } of planned) {

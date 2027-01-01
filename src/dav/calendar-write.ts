@@ -8,7 +8,7 @@ import { isMissingColumnError, isMissingTableError, isUniqueConstraintError } fr
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { rowsHash } from "./calendar-merge";
 import { parseCalendarObject, type EventFields } from "./calendar-parse";
-import { buildParticipantsJson, calendarEventsWriteTable, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { buildParticipantsJson, calendarEventsWriteTable, calendarMultipleReady, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { withCalendarSchemaColumns } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { calendarBytes, findCalendarByName, findUidConflict, withOverrides } from "./calendar-store";
 import type { CalendarResource, EventRow } from "./calendar-render";
@@ -135,6 +135,7 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 	if (size > oldSize && (await calendarBytes(env, userId)) - oldSize + size > MAX_CALENDAR_BYTES) return insufficientStorage("The calendar");
 
 	const ready = await calendarSchemaReady(env);
+	const multipleReady = ready && await calendarMultipleReady(env);
 	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
 	const id = existing?.id ?? newId("evt");
 	const old = existing?.master;
@@ -160,8 +161,9 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 		inviteSender: parsed.master.inviteSender ?? old?.inviteSender ?? null,
 		recurrenceId: null,
 		davObjectId: id,
+		...(multipleReady ? { calendarId: old?.calendarId ?? null, useCalendarColor: old?.useCalendarColor ?? true } : {}),
 		...masterNew,
-	}, ready);
+	}, ready, multipleReady);
 	const color = old?.color ?? normalizeCalendarColor(undefined);
 	const overrideRows = parsed.overrides.map((fields) => withCalendarSchemaColumns({
 		...columns(fields, now),
@@ -184,7 +186,8 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 		eventStatus: fields.eventStatus ?? null,
 		participants: buildParticipantsJson({ organizer: fields.organizer ?? organizer, attendees: fields.attendees, attendeeResponses: fields.attendeeResponses }),
 		freeBusyStatus: fields.freeBusyStatus ?? null,
-	}, ready));
+		...(multipleReady ? { calendarId: old?.calendarId ?? null, useCalendarColor: old?.useCalendarColor ?? true } : {}),
+	}, ready, multipleReady));
 	// The rows as they will be read back, for the hash the stored body is valid against.
 	const masterRow = { ...(old ?? { reminderMinutes: null, color }), ...masterColumns, id, userId } as EventRow;
 	if (!isConsistentRepeat(masterRow)) return precondition(403, "valid-calendar-object-resource", "C");
@@ -197,7 +200,7 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 	if (old?.davObjectId === id) statements.push(db.delete(calendarEvents).where(and(eq(calendarEvents.userId, userId), eq(calendarEvents.davObjectId, id), ne(calendarEvents.id, id))));
 	// A PUT replaces the whole resource: old occurrence overrides (from JMAP/mail/web) must not survive beside the new VEVENTs.
 	statements.push(db.delete(calendarEventOverrides).where(eq(calendarEventOverrides.eventId, id)));
-	const writeTable = calendarEventsWriteTable(ready);
+	const writeTable = calendarEventsWriteTable(ready, multipleReady);
 	statements.push(existing ? db.update(calendarEvents).set(masterColumns).where(and(eq(calendarEvents.id, id), eq(calendarEvents.userId, userId))) : db.insert(writeTable).values({ ...masterColumns, id, userId, color, createdAt: now } as typeof calendarEvents.$inferInsert));
 	for (let i = 0; i < overrideRows.length; i += ROWS_PER_INSERT) statements.push(db.insert(writeTable).values(overrideRows.slice(i, i + ROWS_PER_INSERT) as (typeof calendarEvents.$inferInsert)[]));
 	// A native event written for the first time has no stored resource yet.

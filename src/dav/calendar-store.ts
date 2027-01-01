@@ -10,7 +10,7 @@ import type { ListedRow } from "@mailflare/plugin-sdk/host/lib/dav/common";
 import { LIST_PAGE, MAX_LISTED } from "@mailflare/plugin-sdk/host/lib/dav/common";
 export { LIST_PAGE, MAX_LISTED };
 import { inviteEventId } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
-import { calendarEventColumns, calendarEventUid, calendarSchemaReady, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarEventUid, calendarMultipleReady, calendarSchemaReady, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { decideCalendarBody } from "./calendar-merge";
 import { nativeResourceName, type CalendarResource, type EventRow } from "./calendar-render";
 
@@ -36,9 +36,9 @@ async function readyFor(env: Env, userId: string, token?: object): Promise<boole
 	return ready;
 }
 
-const joined = (env: Env, ready: boolean) =>
+const joined = (env: Env, ready: boolean, multipleReady: boolean) =>
 	getDb(env)
-		.select({ event: calendarEventColumns(ready), name: davCalendarObjects.name, uid: davCalendarObjects.uid, size: davCalendarObjects.size })
+		.select({ event: calendarEventColumns(ready, multipleReady), name: davCalendarObjects.name, uid: davCalendarObjects.uid, size: davCalendarObjects.size })
 		.from(calendarEvents)
 		.leftJoin(davCalendarObjects, eq(davCalendarObjects.id, calendarEvents.id));
 
@@ -134,9 +134,10 @@ export async function withOverrides(env: Env, userId: string, resources: Calenda
 	const nativeIds = resources.filter((resource) => !isDavMaster(resource)).map((resource) => resource.id);
 	if (!davIds.length && !nativeIds.length) return resources;
 	const ready = await readyFor(env, userId, token);
+	const multipleReady = ready && await calendarMultipleReady(env);
 	for (let i = 0; i < davIds.length; i += OVERRIDE_CHUNK) {
 		const rows = await getDb(env)
-			.select(calendarEventColumns(ready))
+			.select(calendarEventColumns(ready, multipleReady))
 			.from(calendarEvents)
 			.where(and(eq(calendarEvents.userId, userId), isNotNull(calendarEvents.davObjectId), ne(calendarEvents.davObjectId, calendarEvents.id), inArray(calendarEvents.davObjectId, davIds.slice(i, i + OVERRIDE_CHUNK))))
 			.orderBy(asc(calendarEvents.startsAt));
@@ -212,7 +213,8 @@ export async function loadCalendarByNames(env: Env, userId: string, names: strin
 	const wanted = new Set(names);
 	const callToken = token ?? {};
 	const ready = await readyFor(env, userId, callToken);
-	const rows = await joined(env, ready)
+	const multipleReady = ready && await calendarMultipleReady(env);
+	const rows = await joined(env, ready, multipleReady)
 		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, or(inArray(calendarEvents.id, names.map((name) => name.replace(/\.ics$/, ""))), inArray(davCalendarObjects.name, names))))
 		.orderBy(asc(calendarEvents.id));
 	const resources = await withOverrides(env, userId, rows.map((row) => toResource(row as unknown as Joined)).filter((resource) => wanted.has(resource.name)), callToken);
@@ -225,15 +227,17 @@ export async function loadCalendarByNames(env: Env, userId: string, names: strin
  */
 export async function findCalendarByName(env: Env, userId: string, name: string, token?: object): Promise<CalendarResource | undefined> {
 	const ready = await readyFor(env, userId, token);
-	const rows = await joined(env, ready).where(and(eq(calendarEvents.userId, userId), isMaster, or(eq(davCalendarObjects.name, name), eq(calendarEvents.id, name.replace(/\.ics$/, "")))));
+	const multipleReady = ready && await calendarMultipleReady(env);
+	const rows = await joined(env, ready, multipleReady).where(and(eq(calendarEvents.userId, userId), isMaster, or(eq(davCalendarObjects.name, name), eq(calendarEvents.id, name.replace(/\.ics$/, "")))));
 	return rows.map((row) => toResource(row as unknown as Joined)).find((resource) => resource.name === name);
 }
 
 /** Another resource of this user that already has this UID (a stored UID, an invitation row's UID or `<id>@mailflare` of a native event), hidden ones included. */
 export async function findUidConflict(env: Env, userId: string, uid: string, exceptId: string | null, token?: object): Promise<CalendarResource | undefined> {
 	const ready = await readyFor(env, userId, token);
+	const multipleReady = ready && await calendarMultipleReady(env);
 	const invitedId = await inviteEventId(userId, uid);
-	const rows = await joined(env, ready).where(and(
+	const rows = await joined(env, ready, multipleReady).where(and(
 		eq(calendarEvents.userId, userId), isMaster,
 		or(matchesUid(uid, ready), eq(calendarEvents.id, invitedId)),
 		exceptId === null ? undefined : ne(calendarEvents.id, exceptId),
@@ -244,7 +248,8 @@ export async function findUidConflict(env: Env, userId: string, uid: string, exc
 /** Visible resources in id order after `after`, one more than `limit` so the caller can tell it was cut. Without overrides: `withOverrides` adds them to the rows that need them. */
 export async function listCalendar(env: Env, userId: string, limit: number, where?: ReturnType<typeof and>, after?: string, token?: object): Promise<CalendarResource[]> {
 	const ready = await readyFor(env, userId, token);
-	const rows = await joined(env, ready)
+	const multipleReady = ready && await calendarMultipleReady(env);
+	const rows = await joined(env, ready, multipleReady)
 		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, where, after === undefined ? undefined : gt(calendarEvents.id, after)))
 		.orderBy(asc(calendarEvents.id))
 		.limit(limit + 1);

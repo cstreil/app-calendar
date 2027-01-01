@@ -4,7 +4,7 @@ import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEventOverrides, calendarEvents } from "@mailflare/plugin-sdk/host/db/schema";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { createCalendarInvitation } from "@mailflare/plugin-sdk/host/lib/calendar/utils";
-import { calendarEventColumns, calendarEventUid, calendarSchemaReady, calendarStoredSentUid, previousCalendarOutboxUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarEventUid, calendarMultipleReady, calendarSchemaReady, calendarStoredSentUid, previousCalendarOutboxUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { normalizeCalendarRecipient, normalizeCalendarRecipients } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
 import { calendarEventIsOrigin } from "@mailflare/plugin-sdk/host/lib/calendar/origin";
 import { listOwnAddresses } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
@@ -38,7 +38,8 @@ async function postHandler(request: Request, { params }: CalendarEventRouteParam
 	if (!recipient) return NextResponse.json({ error: "Choose a guest to send the invitation to again" }, { status: 400 });
 	const db = getDb(env);
 	const ready = await calendarSchemaReady(env);
-	const [event] = await db.select(calendarEventColumns(ready)).from(calendarEvents)
+	const multipleReady = ready && await calendarMultipleReady(env);
+	const [event] = await db.select(calendarEventColumns(ready, multipleReady)).from(calendarEvents)
 		.where(and(eq(calendarEvents.id, occurrence?.seriesId ?? eventId), eq(calendarEvents.userId, user.id))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
 	if (!event) return NextResponse.json({ error: "Event not found" }, { status: 404 });
 	if (!ready) return NextResponse.json({ error: "Retrying invitations requires the calendar update" }, { status: 409 });

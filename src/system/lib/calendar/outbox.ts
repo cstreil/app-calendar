@@ -2,7 +2,7 @@ import { and, asc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from "drizzl
 import { getDb, type AppDatabase } from "@mailflare/plugin-sdk/host/db";
 import { calendarEvents, calendarItipOutbox, calendarItipOutboxContent, davChanges, messageAttachments, messages, users } from "@mailflare/plugin-sdk/host/db/schema";
 import { isEmailAppOn } from "@mailflare/plugin-sdk/host/lib/apps/mail-app";
-import { calendarEventColumns, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarMultipleReady, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { answerICloudInvitation, dmarcDomainFromDetail, extractICloudInvitationLink, isAppleAuthenticatedSender, isICloudOrganizer, maskICloudSecret, parseStoredInviteAnswer } from "@mailflare/plugin-sdk/host/lib/calendar/icloud-reply";
 import type { InviteResponse } from "@mailflare/plugin-sdk/host/lib/calendar/invite";
 import { isMissingColumnError, isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
@@ -930,7 +930,8 @@ async function deliverICloudReply(env: CloudflareEnv, db: AppDatabase, row: Outb
 	let organizerToken = "";
 	try {
 		const ready = await calendarSchemaReady(db);
-		const [eventRow] = await db.select(calendarEventColumns(ready)).from(calendarEvents)
+		const multipleReady = ready && await calendarMultipleReady(db);
+		const [eventRow] = await db.select(calendarEventColumns(ready, multipleReady)).from(calendarEvents)
 			.where(and(eq(calendarEvents.id, row.eventId), eq(calendarEvents.userId, row.userId))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
 		const messageId = meta?.inviteMessageId ?? eventRow?.inviteMessageId ?? null;
 		const message = await loadMessage(env, db, messageId);

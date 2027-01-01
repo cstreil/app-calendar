@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEvents, meetingLinks } from "@mailflare/plugin-sdk/host/db/schema";
-import { calendarEventColumns, calendarEventUid, calendarSchemaReady, calendarStoredSentUid, previousCalendarOutboxUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarEventColumns, calendarEventUid, calendarMultipleReady, calendarSchemaReady, calendarStoredSentUid, previousCalendarOutboxUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { calendarSequenceGuardStatements, runCalendarBatch, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { normalizeCalendarRecipients } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
 import { isUniqueConstraintError } from "@mailflare/plugin-sdk/host/lib/database-errors";
@@ -31,7 +31,8 @@ async function postHandler(request: Request, { params }: CalendarEventRouteParam
 	const input = (await readJsonObject<{ from?: string; mailboxId?: string | null }>(request)) ?? {};
 	const db = getDb(env);
 	const ready = await calendarSchemaReady(env);
-	const [event] = await db.select(calendarEventColumns(ready)).from(calendarEvents).where(and(eq(calendarEvents.id, eventId), eq(calendarEvents.userId, user.id))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
+	const multipleReady = ready && await calendarMultipleReady(env);
+	const [event] = await db.select(calendarEventColumns(ready, multipleReady)).from(calendarEvents).where(and(eq(calendarEvents.id, eventId), eq(calendarEvents.userId, user.id))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
 	if (!event) return NextResponse.json({ error: "Event not found" }, { status: 404 });
 	const [meeting] = await db.select().from(meetingLinks).where(and(eq(meetingLinks.userId, user.id), eq(meetingLinks.eventId, event.id))).limit(1);
 	if (!meeting) return NextResponse.json({ error: "This event did not ask for a video call" }, { status: 409 });

@@ -1,8 +1,10 @@
 import { and, eq, inArray, isNull, lt, or, gt, ne, notInArray, sql } from "drizzle-orm";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { calendarEventOverrides, calendarEvents, users } from "@mailflare/plugin-sdk/host/db/schema";
+import { calendarEventOverrides, calendarEvents, calendarOptions, davCollections, users } from "@mailflare/plugin-sdk/host/db/schema";
+import { concatText } from "@mailflare/plugin-sdk/host/db/sql";
+import { calendarAvailabilityForUsers, defaultCalendarIdsForUsers, eventIsInUnavailableCalendar } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
-import { buildParticipantsJson, calendarEventColumns, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { buildParticipantsJson, calendarEventColumns, calendarMultipleReady, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { dateFromZonedFields, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { chunkIds } from "./chunks";
 import { parseCalendarRepeatDays, parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
@@ -126,11 +128,17 @@ export function busyCheck(events: ExistingCalendarEvent[], from: Date, to: Date,
 /** `(start, end) => busy` for the given people over [from, to). Declined, cancelled and not-yet-answered events do not count. */
 export async function hostBusyChecker(env: CloudflareEnv, hostIds: string[], from: Date, to: Date): Promise<(start: Date, end: Date) => boolean> {
 	const ready = await calendarSchemaReady(env);
-	const existing = await getDb(env).select(calendarEventColumns(ready)).from(calendarEvents).where(and(inArray(calendarEvents.userId, hostIds), lt(calendarEvents.startsAt, to), or(gt(calendarEvents.endsAt, from), ne(calendarEvents.repeat, "none")), or(isNull(calendarEvents.responseStatus), notInArray(calendarEvents.responseStatus, [...OFF_CALENDAR_RESPONSES])))) as unknown as (typeof calendarEvents.$inferSelect)[];
+	const multipleReady = ready && await calendarMultipleReady(env);
+	const db = getDb(env);
+	let existing = await db.select(calendarEventColumns(ready, multipleReady)).from(calendarEvents).where(and(inArray(calendarEvents.userId, hostIds), lt(calendarEvents.startsAt, to), or(gt(calendarEvents.endsAt, from), ne(calendarEvents.repeat, "none")), or(isNull(calendarEvents.responseStatus), notInArray(calendarEvents.responseStatus, [...OFF_CALENDAR_RESPONSES])))) as unknown as (typeof calendarEvents.$inferSelect)[];
+	// Calendars with in_availability false do not make their owner busy.
+	if (multipleReady && existing.length) {
+		const availability = await calendarAvailabilityForUsers(db, hostIds);
+		existing = existing.filter((event) => !eventIsInUnavailableCalendar(event.userId, event.calendarId ?? null, availability));
+	}
 	// Moved/extra occurrences block at their override time: one map for the whole host set, in D1-safe chunks.
 	const overridesById = new Map<string, BookingOverride[]>();
 	if (existing.length) {
-		const db = getDb(env);
 		for (const chunk of chunkIds(existing.map((row) => row.id))) {
 			const rows = await db.select().from(calendarEventOverrides).where(inArray(calendarEventOverrides.eventId, chunk));
 			for (const row of rows) {
@@ -166,30 +174,52 @@ export async function createBookedCalendarEventsWithUid(env: CloudflareEnv, even
 	const endSeconds = Math.floor(new Date(endsAt).getTime() / 1000);
 	const nowSeconds = Math.floor(Date.now() / 1000);
 	const ready = await calendarSchemaReady(env);
+	const multipleReady = ready && await calendarMultipleReady(env);
+	const db = getDb(env);
 	const uid = `${newId("bkg")}@mailflare`;
-	const hostRows = hostIds.map((id) => ({ hostId: id, eventId: newId("evt") }));
+	const defaultCalendars = multipleReady ? await defaultCalendarIdsForUsers(db, hostIds) : new Map<string, string | null>();
+	const hostRows = hostIds.map((id) => ({ hostId: id, eventId: newId("evt"), calendarId: defaultCalendars.get(id) ?? null }));
 	const guestList = [guestEmail, ...guestEmails];
-	// Fixed per-booking values are bound once; only the host id and its new event id vary per host, keeping
-	// the statement under D1's 100 bound parameters for 20 hosts.
+	// Fixed per-booking values are bound once; only the host id, its new event id and default calendar vary per host,
+	// keeping the statement under D1's 100 bound parameters for 20 hosts.
 	const participants = buildParticipantsJson({ organizer: null, attendees: guestList, attendeeResponses: null }) ?? "{}";
-	const requested = sql.join(hostRows.map((row) => sql`select ${row.hostId} as host_id, ${row.eventId} as event_id`), sql` union all `);
+	const requested = sql.join(hostRows.map((row) => multipleReady
+		? sql`select ${row.hostId} as host_id, ${row.eventId} as event_id, ${row.calendarId} as calendar_id`
+		: sql`select ${row.hostId} as host_id, ${row.eventId} as event_id`), sql` union all `);
 	const hostList = sql.join(hostIds.map((id) => sql`${id}`), sql`, `);
 	// The same events availableBookingSlots ignores: declined, cancelled and not-yet-answered ones are not on the calendar.
 	const offCalendar = sql.join(OFF_CALENDAR_RESPONSES.map((status) => sql`${status}`), sql`, `);
-	const columns = sql.join([...COLUMNS, ...(ready ? ["uid", "organizer", "free_busy_status", "participants"] : [])].map((name) => sql.identifier(name)), sql`, `);
+	const columns = sql.join([
+		...COLUMNS,
+		...(ready ? ["uid", "organizer", "free_busy_status", "participants"] : []),
+		...(multipleReady ? ["calendar_id", "use_calendar_color"] : []),
+	].map((name) => sql.identifier(name)), sql`, `);
 	const description = [`Booked by ${guestName} (${guestEmail})`, notes].filter(Boolean).join("\n\n");
-	const selectedColumns = ready
+	const selectedBase = ready
 		? sql`requested_hosts.event_id, requested_hosts.host_id, null, ${`${event.name} with ${guestName}`}, ${description}, ${event.location},
 			${JSON.stringify(guestList)}, ${event.color}, 'none', '[]', '[]', ${event.timeZone}, ${startSeconds}, ${endSeconds}, ${nowSeconds}, ${nowSeconds},
 			${uid}, (select ${users.email} from ${users} where ${users.id} = requested_hosts.host_id), 'busy', ${participants}`
 		: sql`requested_hosts.event_id, requested_hosts.host_id, null, ${`${event.name} with ${guestName}`}, ${description}, ${event.location},
 			${JSON.stringify(guestList)}, ${event.color}, 'none', '[]', '[]', ${event.timeZone}, ${startSeconds}, ${endSeconds}, ${nowSeconds}, ${nowSeconds}`;
-	const result = await getDb(env).run(sql`insert into ${calendarEvents} (${columns})
+	// A booking type's colour counts as chosen, so the event keeps that colour instead of its calendar's.
+	const selectedColumns = multipleReady ? sql`${selectedBase}, requested_hosts.calendar_id, ${false}` : selectedBase;
+	// Busy times come only from calendars with in_availability true (the base calendar when no row says otherwise).
+	const effectiveCalendar = sql`case when busy.${sql.identifier("calendar_id")} is not null and exists (
+			select 1 from ${davCollections} dc where dc.${sql.identifier("user_id")} = busy.${sql.identifier("user_id")}
+				and dc.${sql.identifier("kind")} = 'calendar' and dc.${sql.identifier("id")} = busy.${sql.identifier("calendar_id")}
+		) then busy.${sql.identifier("calendar_id")} else ${concatText("cal:", sql`busy.${sql.identifier("user_id")}`)} end`;
+	const availabilityGuard = multipleReady
+		? sql` and not exists (
+			select 1 from ${calendarOptions} opt where opt.${sql.identifier("user_id")} = busy.${sql.identifier("user_id")}
+				and opt.${sql.identifier("collection_id")} = (${effectiveCalendar}) and not opt.${sql.identifier("in_availability")}
+		)`
+		: sql``;
+	const result = await db.run(sql`insert into ${calendarEvents} (${columns})
 		select ${selectedColumns}
 		from (${requested}) requested_hosts
 		where (select count(*) from ${calendarEvents} busy where busy.${sql.identifier("user_id")} in (${hostList}) and busy.${sql.identifier("repeat")} = 'none'
 			and (busy.${sql.identifier("response_status")} is null or busy.${sql.identifier("response_status")} not in (${offCalendar}))
-			and busy.${sql.identifier("starts_at")} < ${endSeconds} and busy.${sql.identifier("ends_at")} > ${startSeconds}) = 0`);
+			and busy.${sql.identifier("starts_at")} < ${endSeconds} and busy.${sql.identifier("ends_at")} > ${startSeconds}${availabilityGuard}) = 0`);
 	// The insert creates every host event or none. D1 also counts writes from the CalDAV change-log trigger.
 	return (result as unknown as { meta: { changes: number } }).meta.changes >= hostIds.length ? uid : null;
 }

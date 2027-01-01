@@ -4,7 +4,7 @@ import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEventOverrides, calendarEvents } from "@mailflare/plugin-sdk/host/db/schema";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { createCalendarInvitation } from "@mailflare/plugin-sdk/host/lib/calendar/utils";
-import { buildParticipantsJson, calendarEventColumns, calendarEventUid, calendarSchemaReady, calendarStoredSentUid, defaultCalendarUid, previousCalendarOutboxUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { buildParticipantsJson, calendarEventColumns, calendarEventUid, calendarMultipleReady, calendarSchemaReady, calendarStoredSentUid, defaultCalendarUid, previousCalendarOutboxUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { calendarSequenceGuardStatements, insertCalendarEvent, runCalendarBatch, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { normalizeCalendarRecipients } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
 import { calendarEventIsOrigin } from "@mailflare/plugin-sdk/host/lib/calendar/origin";
@@ -96,7 +96,8 @@ async function patchHandler(request: Request, { params }: CalendarEventRoutePara
 	if (effectiveFrom && Number.isNaN(effectiveFrom.getTime())) return NextResponse.json({ error: "Invalid repeat start" }, { status: 400 });
 	const db = getDb(env);
 	const schemaReady = await calendarSchemaReady(env);
-	const [existing] = await db.select(calendarEventColumns(schemaReady)).from(calendarEvents).where(and(eq(calendarEvents.id, occurrence?.seriesId ?? eventId), eq(calendarEvents.userId, user.id))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
+	const multipleReady = schemaReady && await calendarMultipleReady(env);
+	const [existing] = await db.select(calendarEventColumns(schemaReady, multipleReady)).from(calendarEvents).where(and(eq(calendarEvents.id, occurrence?.seriesId ?? eventId), eq(calendarEvents.userId, user.id))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
 	if (!existing) return NextResponse.json({ error: "Event not found" }, { status: 404 });
 	const ownAddresses = await ownAddressesFor(db, user.id);
 	// One shared origin decision (web, JMAP, delete and transfer): a received invitation keeps silent; an own
@@ -321,7 +322,8 @@ async function deleteHandler(request: Request, { params }: CalendarEventRoutePar
 	if (effectiveFrom && Number.isNaN(effectiveFrom.getTime())) return NextResponse.json({ error: "Invalid repeat start" }, { status: 400 });
 	const db = getDb(env);
 	const schemaReady = await calendarSchemaReady(env);
-	const [existing] = await db.select(calendarEventColumns(schemaReady)).from(calendarEvents).where(and(eq(calendarEvents.id, occurrence?.seriesId ?? eventId), eq(calendarEvents.userId, user.id))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
+	const multipleReady = schemaReady && await calendarMultipleReady(env);
+	const [existing] = await db.select(calendarEventColumns(schemaReady, multipleReady)).from(calendarEvents).where(and(eq(calendarEvents.id, occurrence?.seriesId ?? eventId), eq(calendarEvents.userId, user.id))).limit(1) as unknown as (typeof calendarEvents.$inferSelect)[];
 	if (!existing) return NextResponse.json({ error: "Event not found" }, { status: 404 });
 	if (occurrence && (existing.repeat === "none" || occurrence.startsAt < existing.startsAt || (existing.repeatUntil && occurrence.startsAt >= existing.repeatUntil))) return NextResponse.json({ error: "Occurrence not found" }, { status: 404 });
 	const ownAddresses = await ownAddressesFor(db, user.id);

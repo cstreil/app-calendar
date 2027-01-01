@@ -1,7 +1,7 @@
 import { and, eq, gte, isNotNull, or } from "drizzle-orm";
 import type { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEventOverrides, calendarEvents } from "@mailflare/plugin-sdk/host/db/schema";
-import { calendarSchemaReady, defaultCalendarUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarMultipleReady, calendarSchemaReady, defaultCalendarUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { insertCalendarEvent, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { isMissingColumnError, isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 
@@ -34,18 +34,24 @@ export async function deleteOverridesFrom(db: Db, userId: string, masterId: stri
 }
 
 /** "This and following" edit: the new series takes over from `splitAt`, the old one is ended by `endPatch`, and the old series' overrides at or after the split are cut off with it. */
-export async function splitSeriesRows(db: Db, userId: string, existing: { id: string; davObjectId: string | null }, splitAt: Date, fresh: typeof calendarEvents.$inferInsert, endPatch: Partial<typeof calendarEvents.$inferInsert>, options: SeriesWriteOptions = {}): Promise<void> {
+export async function splitSeriesRows(db: Db, userId: string, existing: { id: string; davObjectId: string | null; calendarId?: string | null; useCalendarColor?: boolean }, splitAt: Date, fresh: typeof calendarEvents.$inferInsert, endPatch: Partial<typeof calendarEvents.$inferInsert>, options: SeriesWriteOptions = {}): Promise<void> {
 	const ready = await calendarSchemaReady(db);
+	const multipleReady = ready && await calendarMultipleReady(db);
 	const now = options.now ?? new Date();
-	const insertValues = { updatedAt: now, ...fresh, ...(fresh.id ? { uid: fresh.uid ?? defaultCalendarUid(fresh.id) } : {}) };
+	const insertValues: Record<string, unknown> = { updatedAt: now, ...fresh, ...(fresh.id ? { uid: fresh.uid ?? defaultCalendarUid(fresh.id) } : {}) };
+	// A fork continues its master's calendar membership and colour choice.
+	if (multipleReady) {
+		if (insertValues.calendarId === undefined) insertValues.calendarId = existing.calendarId ?? null;
+		if (insertValues.useCalendarColor === undefined) insertValues.useCalendarColor = existing.useCalendarColor ?? true;
+	}
 	if (options.batch) {
-		await insertCalendarEvent(db, userId, insertValues as Record<string, unknown> & { id: string; userId: string }, { schemaReady: ready, batch: options.batch, now });
-		await updateCalendarEvent(db, { id: existing.id, userId }, { ...endPatch, updatedAt: endPatch.updatedAt ?? now }, { schemaReady: ready, batch: options.batch, now, expectedSequence: options.expectedSequence });
+		await insertCalendarEvent(db, userId, insertValues as Record<string, unknown> & { id: string; userId: string }, { schemaReady: ready, multipleReady, batch: options.batch, now });
+		await updateCalendarEvent(db, { id: existing.id, userId }, { ...endPatch, updatedAt: endPatch.updatedAt ?? now }, { schemaReady: ready, multipleReady, batch: options.batch, now, expectedSequence: options.expectedSequence });
 		if (existing.davObjectId === existing.id) await deleteOverridesFrom(db, userId, existing.id, splitAt, options);
 		return;
 	}
-	await insertCalendarEvent(db, userId, insertValues as Record<string, unknown> & { id: string; userId: string }, { schemaReady: ready, now });
-	await updateCalendarEvent(db, { id: existing.id, userId }, { ...endPatch, updatedAt: endPatch.updatedAt ?? now }, { schemaReady: ready, now, expectedSequence: options.expectedSequence });
+	await insertCalendarEvent(db, userId, insertValues as Record<string, unknown> & { id: string; userId: string }, { schemaReady: ready, multipleReady, now });
+	await updateCalendarEvent(db, { id: existing.id, userId }, { ...endPatch, updatedAt: endPatch.updatedAt ?? now }, { schemaReady: ready, multipleReady, now, expectedSequence: options.expectedSequence });
 	if (existing.davObjectId === existing.id) await deleteOverridesFrom(db, userId, existing.id, splitAt);
 }
 

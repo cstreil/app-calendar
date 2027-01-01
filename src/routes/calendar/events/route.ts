@@ -9,7 +9,7 @@ import { assertInviteesAllowed } from "@mailflare/plugin-sdk/host/lib/deliverabi
 import { SuppressedRecipientError, suppressedRecipientBody } from "@mailflare/plugin-sdk/host/lib/deliverability/suppression-utils";
 import { planScheduling, deliverScheduling } from "../../../system/lib/calendar/scheduling";
 import { inviteStatusesForEvents } from "../../../system/lib/calendar/outbox";
-import { buildParticipantsJson, calendarEventColumns, calendarSchemaReady, defaultCalendarUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { buildParticipantsJson, calendarEventColumns, calendarMultipleReady, calendarSchemaReady, defaultCalendarUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { insertCalendarEvent, runCalendarBatch } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { normalizeCalendarRecipients } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
 import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
@@ -35,7 +35,8 @@ async function getHandler(request: Request) {
 	const { start, end } = range;
 	const db = getDb(env);
 	const ready = await calendarSchemaReady(env);
-	const events = await db.select(calendarEventColumns(ready)).from(calendarEvents)
+	const multipleReady = ready && await calendarMultipleReady(env);
+	const events = await db.select(calendarEventColumns(ready, multipleReady)).from(calendarEvents)
 		.where(and(
 			eq(calendarEvents.userId, user.id),
 			lt(calendarEvents.startsAt, end),
@@ -114,7 +115,8 @@ async function postHandler(request: Request) {
 		if (earlier) {
 			// A retry after a time-out: the event may already exist, and then it is the answer.
 			const retryReady = await calendarSchemaReady(env);
-			const [existing] = await getDb(env).select(calendarEventColumns(retryReady)).from(calendarEvents).where(and(eq(calendarEvents.id, earlier.eventId), eq(calendarEvents.userId, user.id))).limit(1);
+			const retryMultipleReady = retryReady && await calendarMultipleReady(env);
+			const [existing] = await getDb(env).select(calendarEventColumns(retryReady, retryMultipleReady)).from(calendarEvents).where(and(eq(calendarEvents.id, earlier.eventId), eq(calendarEvents.userId, user.id))).limit(1);
 			if (existing) return NextResponse.json({ event: existing, meeting: { status: earlier.status, joinUrl: earlier.joinUrl } });
 			eventId = earlier.eventId;
 		}
