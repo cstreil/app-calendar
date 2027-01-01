@@ -6,10 +6,11 @@ import { parseCalendarRepeatDays, parseExcludedOccurrences } from "@mailflare/pl
 import { zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { expandRrule, parseRrule, repeatMatchesRule } from "@mailflare/plugin-sdk/host/lib/calendar/rrule";
 import {
-	firstRawProp, isRawComponent, isRawProp, makeRawComponent, makeRawProp, parseRawCalendar, rawChildren, rawPropFromText, rawProps,
+	editRawProp, firstRawProp, isRawComponent, isRawProp, makeRawComponent, makeRawProp, parseRawCalendar, rawChildren, rawPropFromText, rawProps,
 	serializeRawCalendar,
 } from "../system/lib/calendar/jscalendar-ical";
 import type { RawIcsComponent, RawIcsDocument, RawIcsProperty } from "../system/lib/calendar/jscalendar-types";
+import { occurrenceOwnAnswers, receivedInvitationAnswer, type OccurrenceResponseLike, type OwnAnswerStatus } from "../system/lib/calendar/own-answer";
 import type { CalendarResource, EventRow } from "./calendar-render";
 
 /** A row as the VEVENT builder reads it; `excluded` instants are left out of the exclusions (an override row stands in for them). */
@@ -49,10 +50,22 @@ export async function decideCalendarBody(input: {
 	overrides: EventRow[];
 	userZone?: string | null;
 	resource?: { id?: string; name?: string; uid?: string };
+	ownAddresses?: readonly string[] | null;
+	occurrenceResponses?: readonly OccurrenceResponseLike[] | null;
 }): Promise<CalendarBodyDecision> {
 	if (input.storedBody === null) return { body: null, source: "rows" };
 	if (input.storedRowsHash !== null && input.storedRowsHash === await rowsHash(input.master, input.overrides)) {
-		return { body: input.storedBody, source: "stored" };
+		if (!input.ownAddresses?.length) return { body: input.storedBody, source: "stored" };
+		const answer = receivedInvitationAnswer(input.master, input.ownAddresses);
+		const occurrenceAnswers = occurrenceOwnAnswers({
+			master: input.master,
+			overrides: input.overrides,
+			occurrenceResponses: input.occurrenceResponses,
+			ownAddresses: input.ownAddresses,
+		});
+		if (!answer && !occurrenceAnswers.size) return { body: input.storedBody, source: "stored" };
+		const patched = applyOwnAnswerToStoredBody(input.storedBody, input.ownAddresses, answer, occurrenceAnswers, input.userZone);
+		return { body: patched, source: patched === input.storedBody ? "stored" : "merged" };
 	}
 	const merged = mergeCalendarBody(input.storedBody, {
 		id: input.resource?.id ?? input.master.id,
@@ -60,7 +73,7 @@ export async function decideCalendarBody(input: {
 		uid: input.resource?.uid ?? "",
 		master: input.master,
 		overrides: input.overrides,
-	}, input.userZone);
+	}, input.userZone, input.ownAddresses, input.occurrenceResponses);
 	return merged === null ? { body: null, source: "rows" } : { body: merged, source: "merged" };
 }
 
@@ -78,23 +91,93 @@ function parseJson<T>(value: string | null, fallback: T): T {
 	}
 }
 
+type AttendeeAnswerOptions = {
+	ownAddresses?: readonly string[] | null;
+	fallbackAnswer?: OwnAnswerStatus | null;
+	storedOccurrenceAnswer?: OwnAnswerStatus | null;
+	isOccurrence?: boolean;
+};
+
 /** The ATTENDEE lines for a row: a line the client wrote is kept (its PARTSTAT follows the row), a new guest gets a plain one. */
-function attendeeProps(row: EventRow, stored: RawIcsComponent | undefined, eol: string): RawIcsProperty[] {
+function attendeeProps(row: EventRow, stored: RawIcsComponent | undefined, eol: string, options: AttendeeAnswerOptions = {}): RawIcsProperty[] {
+	const { ownAddresses, fallbackAnswer = null, storedOccurrenceAnswer = null, isOccurrence = false } = options;
 	const guests = parseJson<string[]>(row.attendees, []);
-	const responses = parseJson<Record<string, string>>(row.attendeeResponses, {});
+	const responses = new Map(Object.entries(parseJson<Record<string, string>>(row.attendeeResponses, {})).map(([key, value]) => [mailto(key), String(value).toUpperCase()]));
+	const answer = isOccurrence ? null : receivedInvitationAnswer(row, ownAddresses);
+	const own = new Set((ownAddresses ?? []).map(mailto).filter(Boolean));
 	const known = new Map<string, RawIcsProperty>();
 	for (const property of stored ? rawProps(stored, "ATTENDEE") : []) {
 		const address = mailto(property.value);
 		if (!known.has(address)) known.set(address, property);
 	}
 	return guests.map((address) => {
-		const status = responses[address]?.toUpperCase();
-		const old = known.get(address);
+		const key = mailto(address);
+		const old = known.get(key);
+		let status: string | undefined;
+		if (own.has(key)) {
+			if (isOccurrence) {
+				if (storedOccurrenceAnswer) status = storedOccurrenceAnswer.toUpperCase();
+				else {
+					const current = (old?.params.PARTSTAT ?? "").trim().toUpperCase();
+					if (current && current !== "NEEDS-ACTION") status = undefined;
+					else if (fallbackAnswer) status = fallbackAnswer.toUpperCase();
+					else status = responses.get(key);
+				}
+			} else if (answer) status = answer.toUpperCase();
+			else status = responses.get(key);
+		} else status = responses.get(key);
 		if (!old) return rawPropFromText(`ATTENDEE;PARTSTAT=${status ?? "NEEDS-ACTION"}:mailto:${address}`, eol);
 		if (!status || (old.params.PARTSTAT ?? "").toUpperCase() === status) return old;
 		const params = Object.entries({ ...old.params, PARTSTAT: status }).map(([key, value]) => `;${key}=${quote(value)}`).join("");
 		return rawPropFromText(`ATTENDEE${params}:${old.value}`, eol);
 	});
+}
+
+/**
+ * Changes only the PARTSTAT of matching own ATTENDEE properties of VEVENTs in a body that is
+ * otherwise kept byte for byte. Occurrence components use their stored occurrence answer, keep a
+ * client-written PARTSTAT other than NEEDS-ACTION, and only fall back to the master answer.
+ */
+function applyOwnAnswerToStoredBody(
+	storedBody: string,
+	ownAddresses: readonly string[],
+	masterAnswer: OwnAnswerStatus | null,
+	occurrenceAnswers: ReadonlyMap<number, OwnAnswerStatus>,
+	userZone?: string | null,
+): string {
+	const doc = parseRawCalendar(storedBody);
+	if (!doc) return storedBody;
+	const own = new Set(ownAddresses.map(mailto).filter(Boolean));
+	if (!own.size) return storedBody;
+	const zone = validTimeZone(userZone) ?? "UTC";
+	let changed = false;
+	for (const event of rawChildren(doc.root, "VEVENT")) {
+		const recurrenceProp = firstRawProp(event, "RECURRENCE-ID");
+		let occurrenceAnswer: OwnAnswerStatus | null = null;
+		if (recurrenceProp) {
+			const parsed = parseIcsDate(recurrenceProp, zone);
+			if (!parsed) continue;
+			occurrenceAnswer = occurrenceAnswers.get(parsed.date.getTime()) ?? null;
+		}
+		for (let index = 0; index < event.items.length; index += 1) {
+			const item = event.items[index];
+			if (!isRawProp(item) || item.name !== "ATTENDEE" || !own.has(mailto(item.value))) continue;
+			const current = (item.params.PARTSTAT ?? "").trim().toUpperCase();
+			let target: string | null = null;
+			if (!recurrenceProp) {
+				target = masterAnswer ? masterAnswer.toUpperCase() : null;
+			} else if (occurrenceAnswer) {
+				target = occurrenceAnswer.toUpperCase();
+			} else {
+				if (current && current !== "NEEDS-ACTION") continue;
+				target = masterAnswer ? masterAnswer.toUpperCase() : null;
+			}
+			if (!target || current === target) continue;
+			event.items[index] = editRawProp(item, { params: { PARTSTAT: target } }, item.eol || doc.eol);
+			changed = true;
+		}
+	}
+	return changed ? serializeRawCalendar(doc) : storedBody;
 }
 
 type DesiredProps = { name: string; props: RawIcsProperty[] };
@@ -139,7 +222,7 @@ function floatingStamp(value: Date, zone: string): string {
 	return `${fields.getUTCFullYear()}${pad(fields.getUTCMonth() + 1)}${pad(fields.getUTCDate())}T${pad(fields.getUTCHours())}${pad(fields.getUTCMinutes())}${pad(fields.getUTCSeconds())}`;
 }
 
-function desiredProperties(row: EventRow, resource: CalendarResource, stored: RawIcsComponent | undefined, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }, eol: string): { uid: RawIcsProperty | null; recurrenceId: RawIcsComponent["items"][number] | null; desired: DesiredProps[]; attendees: RawIcsProperty[]; sequence: RawIcsProperty; keepRule: boolean; preserveExdate: boolean } {
+function desiredProperties(row: EventRow, resource: CalendarResource, stored: RawIcsComponent | undefined, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }, eol: string, answerOptions: AttendeeAnswerOptions = {}): { uid: RawIcsProperty | null; recurrenceId: RawIcsComponent["items"][number] | null; desired: DesiredProps[]; attendees: RawIcsProperty[]; sequence: RawIcsProperty; keepRule: boolean; preserveExdate: boolean } {
 	let lines = generatedLines(row, resource, recurrenceId, userZone, extra);
 	// A floating event (no zone on the row) keeps its floating wall time when a stale body is merged; otherwise the
 	// generated UTC markers would change its meaning after a zone change.
@@ -172,7 +255,7 @@ function desiredProperties(row: EventRow, resource: CalendarResource, stored: Ra
 		uid,
 		recurrenceId: stored && firstRawProp(stored, "RECURRENCE-ID") ? null : recurrence,
 		desired: grouped,
-		attendees: attendeeProps(row, stored, eol),
+		attendees: attendeeProps(row, stored, eol, answerOptions),
 		sequence: rawPropFromText(`SEQUENCE:${extra.sequence}`, eol),
 		keepRule,
 		preserveExdate,
@@ -201,8 +284,8 @@ function newValarm(reminderMinutes: number, title: string, eol: string): RawIcsC
  * Merges one VEVENT in place: client lines that the rows do not own keep their exact bytes (folding and line ending
  * included); the mapped properties are replaced by what the rows say. `stored` may be null for a new override VEVENT.
  */
-function mergeEventComponent(stored: RawIcsComponent | undefined, row: EventRow, resource: CalendarResource, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }, eol: string): RawIcsComponent {
-	const info = desiredProperties(row, resource, stored, recurrenceId, userZone, extra, eol);
+function mergeEventComponent(stored: RawIcsComponent | undefined, row: EventRow, resource: CalendarResource, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }, eol: string, answerOptions: AttendeeAnswerOptions = {}): RawIcsComponent {
+	const info = desiredProperties(row, resource, stored, recurrenceId, userZone, extra, eol, answerOptions);
 	const uid = stored && firstRawProp(stored, "UID") ? stored.items.find((item): item is RawIcsProperty => isRawProp(item) && item.name === "UID")! : info.uid;
 	if (!stored) {
 		const items: (RawIcsProperty | RawIcsComponent)[] = [];
@@ -330,9 +413,9 @@ function componentFromVtimezone(zone: string, year: number, eol: string): RawIcs
  * overrides whose rows are gone are dropped; a zone the rows now use gets its VTIMEZONE. A first reminder set in
  * Mailflare becomes the first alarm's trigger. Null when the stored text cannot be read, so the caller generates the body.
  */
-export function mergeCalendarBody(storedBody: string, resource: CalendarResource, userZone?: string | null): string | null {
+export function mergeCalendarBody(storedBody: string, resource: CalendarResource, userZone?: string | null, ownAddresses?: readonly string[] | null, occurrenceResponses?: readonly OccurrenceResponseLike[] | null): string | null {
 	try {
-		return mergeBody(storedBody, resource, userZone);
+		return mergeBody(storedBody, resource, userZone, ownAddresses, occurrenceResponses);
 	} catch (error) {
 		// Whatever the client's text holds, a read must still answer: the caller generates the body from the rows.
 		if (!warned) {
@@ -345,7 +428,7 @@ export function mergeCalendarBody(storedBody: string, resource: CalendarResource
 
 let warned = false;
 
-function mergeBody(storedBody: string, resource: CalendarResource, userZone?: string | null): string | null {
+function mergeBody(storedBody: string, resource: CalendarResource, userZone?: string | null, ownAddresses?: readonly string[] | null, occurrenceResponses?: readonly OccurrenceResponseLike[] | null): string | null {
 	const doc: RawIcsDocument | null = parseRawCalendar(storedBody);
 	if (!doc) return null;
 	const eol = doc.eol || "\r\n";
@@ -367,13 +450,26 @@ function mergeBody(storedBody: string, resource: CalendarResource, userZone?: st
 		return (Number.isInteger(value) ? value : 0) + 1;
 	};
 	const overridden = new Set(resource.overrides.flatMap((row) => (row.recurrenceId ? [row.recurrenceId.getTime()] : [])));
+	const masterAnswer = receivedInvitationAnswer(resource.master, ownAddresses);
+	const occurrenceAnswers = occurrenceOwnAnswers({
+		master: resource.master,
+		overrides: resource.overrides,
+		occurrenceResponses,
+		ownAddresses,
+	});
 
-	const master = mergeEventComponent(storedMaster, resource.master, resource, undefined, userZone, { sequence: sequenceOf(storedMaster), alarm: true, overridden }, eol);
+	const master = mergeEventComponent(storedMaster, resource.master, resource, undefined, userZone, { sequence: sequenceOf(storedMaster), alarm: true, overridden }, eol, { ownAddresses });
 	const newOverrides: RawIcsComponent[] = [];
 	for (const row of resource.overrides) {
 		const at = row.recurrenceId ?? undefined;
 		const old = at ? storedOverrides.get(at.getTime()) : undefined;
-		const merged = mergeEventComponent(old, row, resource, at, userZone, { sequence: sequenceOf(old), alarm: false }, eol);
+		const storedOccurrenceAnswer = at ? occurrenceAnswers.get(at.getTime()) ?? null : null;
+		const merged = mergeEventComponent(old, row, resource, at, userZone, { sequence: sequenceOf(old), alarm: false }, eol, {
+			ownAddresses,
+			fallbackAnswer: masterAnswer,
+			storedOccurrenceAnswer,
+			isOccurrence: true,
+		});
 		if (old) old.items = merged.items;
 		else newOverrides.push(merged);
 	}

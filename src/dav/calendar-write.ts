@@ -1,17 +1,17 @@
 import { and, eq, ne, or, sql } from "drizzle-orm";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { calendarEvents, calendarEventOverrides, davCalendarObjects, davChanges } from "@mailflare/plugin-sdk/host/db/schema";
+import { calendarEvents, calendarEventOverrides, calendarOccurrenceResponses, davCalendarObjects, davChanges } from "@mailflare/plugin-sdk/host/db/schema";
 import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { isConsistentRepeat } from "../system/lib/calendar/repeat-fields";
 import { OFF_CALENDAR_RESPONSES } from "@mailflare/plugin-sdk/host/lib/calendar/response-status";
-import { isUniqueConstraintError } from "@mailflare/plugin-sdk/host/lib/database-errors";
+import { isMissingColumnError, isMissingTableError, isUniqueConstraintError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { rowsHash } from "./calendar-merge";
 import { parseCalendarObject, type EventFields } from "./calendar-parse";
 import { buildParticipantsJson, calendarEventsWriteTable, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { withCalendarSchemaColumns } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
-import { calendarBytes, findCalendarByName, findUidConflict } from "./calendar-store";
-import type { EventRow } from "./calendar-render";
+import { calendarBytes, findCalendarByName, findUidConflict, withOverrides } from "./calendar-store";
+import type { CalendarResource, EventRow } from "./calendar-render";
 import { calendarCollectionId, etagFromSeq, etagSeqs } from "@mailflare/plugin-sdk/host/lib/dav/changes";
 import { BASE_HEADERS, precondition, text, XML_HEADERS } from "@mailflare/plugin-sdk/host/lib/dav/common";
 import { collectionPath, type DavContext } from "@mailflare/plugin-sdk/host/lib/dav/collections";
@@ -21,6 +21,54 @@ import { recordEventSaved, recordEventsDeleted } from "../system/lib/calendar/ac
 
 /** Rows per insert: 25 bound values each, so three stay under D1's 100 bound parameters. */
 const ROWS_PER_INSERT = 3;
+
+const OWN_RESPONSE_STATUSES = new Set(["needs-action", "accepted", "tentative", "declined"]);
+
+/** The own answer stored for each occurrence before this PUT: the newest of its override row and its occurrence replies. */
+async function previousOccurrenceAnswers(env: CloudflareEnv, userId: string, resource: CalendarResource | undefined, ownAddresses: readonly string[], token?: object): Promise<Map<number, string | null>> {
+	const answers = new Map<number, string | null>();
+	if (!resource) return answers;
+	const chosen = new Map<number, { status: string; at: number }>();
+	const timeMs = (value: unknown): number => {
+		if (value instanceof Date) return value.getTime();
+		if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+		if (typeof value === "string" && value) {
+			const parsed = Date.parse(value);
+			return Number.isFinite(parsed) ? parsed : 0;
+		}
+		return 0;
+	};
+	const [loaded] = await withOverrides(env, userId, [resource], token);
+	for (const row of loaded?.overrides ?? []) {
+		if (!row.recurrenceId || row.davObjectId !== resource.id) continue;
+		const status = row.responseStatus?.trim().toLowerCase() ?? "";
+		if (!OWN_RESPONSE_STATUSES.has(status)) continue;
+		chosen.set(row.recurrenceId.getTime(), { status, at: timeMs(row.updatedAt) });
+	}
+	try {
+		const rows = await getDb(env).select({
+			occurrenceMs: calendarOccurrenceResponses.occurrenceMs,
+			guest: calendarOccurrenceResponses.guest,
+			status: calendarOccurrenceResponses.status,
+			updatedAt: calendarOccurrenceResponses.updatedAt,
+		}).from(calendarOccurrenceResponses).where(eq(calendarOccurrenceResponses.eventId, resource.id));
+		const own = new Set(ownAddresses.map((address) => address.trim().toLowerCase()).filter(Boolean));
+		for (const row of rows) {
+			const guest = (row.guest ?? "").trim().replace(/^mailto:/i, "").toLowerCase();
+			if (!guest || !own.has(guest)) continue;
+			const ms = Number(row.occurrenceMs);
+			const status = (row.status ?? "").trim().toLowerCase();
+			if (!Number.isFinite(ms) || ms <= 0 || !OWN_RESPONSE_STATUSES.has(status)) continue;
+			const at = timeMs(row.updatedAt);
+			const previous = chosen.get(ms);
+			if (!previous || at >= previous.at) chosen.set(ms, { status, at });
+		}
+	} catch (error) {
+		if (!isMissingTableError(error) && !isMissingColumnError(error)) throw error;
+	}
+	for (const [ms, entry] of chosen) answers.set(ms, entry.status);
+	return answers;
+}
 
 /** A row's mapped columns as the insert and update statements write them. */
 const columns = (fields: EventFields, now: Date) => ({
@@ -49,15 +97,28 @@ const conflict = (href: string) =>
  * its ETag. At most 20 statements. The change-log triggers record every row written, so the write moves the ETag and the
  * sync token like any other edit.
  */
-export async function putCalendarResource(ctx: DavContext, name: string, request: Request, addresses: () => Promise<string[]>): Promise<Response> {
+export async function putCalendarResource(ctx: DavContext, name: string, request: Request, addresses: () => Promise<string[]>, personalAddresses?: () => Promise<string[]>): Promise<Response> {
 	const body = await readPutBody(request, ["text/calendar"]);
 	if (body instanceof Response) return body;
-	const parsed = parseCalendarObject(body, ctx.timeZone, await addresses());
-	if ("error" in parsed) return precondition(403, parsed.error, "C");
 
 	const { env, userId } = ctx;
 	const cid = calendarCollectionId(userId);
 	const atName = await findCalendarByName(env, userId, name, request);
+	const ownAddresses = await addresses();
+	const personal = personalAddresses ? await personalAddresses() : ownAddresses;
+	const ownKeys = ownAddresses.map((address) => address.trim().toLowerCase()).filter(Boolean);
+	// Long lines are folded, which can split an address.
+	const lowerBody = ownKeys.length ? body.replace(/\r?\n[ \t]/g, "").toLowerCase() : "";
+	const hasOwnAttendee = ownKeys.some((address) => lowerBody.includes(address));
+	const previousOverrides = hasOwnAttendee
+		? await previousOccurrenceAnswers(env, userId, atName, ownAddresses, request)
+		: new Map<number, string | null>();
+	const parsed = parseCalendarObject(body, ctx.timeZone, ownAddresses, {
+		personalAddresses: personal,
+		previousMasterStatus: atName?.master.responseStatus ?? null,
+		previousOverrideStatuses: previousOverrides,
+	});
+	if ("error" in parsed) return precondition(403, parsed.error, "C");
 	const atNameSeq = atName ? (await etagSeqs(env, cid, [atName.id])).get(atName.id) : undefined;
 	const refused = failedPrecondition(request, atName ? etagFromSeq(atNameSeq, atName.master.updatedAt) : null);
 	if (refused) return refused;

@@ -45,6 +45,7 @@ type AgendaViewProps = {
   today: Date;
   currentTime: number;
   eventsVersion: number;
+  ownAddresses: readonly string[];
   eventFromUrl?: string | null;
   onEventOpened?: () => void;
   onTopDayChange: (day: Date) => void;
@@ -186,7 +187,7 @@ function AgendaRowItem({
 }
 
 export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function AgendaView({
-  today, currentTime, eventsVersion, eventFromUrl, onEventOpened, onTopDayChange, onEdit, onDelete, onAnswered,
+  today, currentTime, eventsVersion, ownAddresses, eventFromUrl, onEventOpened, onTopDayChange, onEdit, onDelete, onAnswered,
 }, ref) {
   const { t } = useLanguage();
   const { shortcutsEnabled } = useShortcuts();
@@ -483,26 +484,28 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
     }
     const previous = prevRowsRef.current;
     const rowsChanged = !!previous && previous.rows !== rows;
-    if (rowsChanged && pinnedDay !== null && scrollToDayTop(pinnedDay)) {
-      prevRowsRef.current = { rows, prefix };
-      return;
-    }
     if (rowsChanged) {
+      // Keep the visible rows exactly in place across a reload or a late chunk; the pinned day is
+      // only a fallback when there is no anchor row to restore.
       const anchor = anchorRef.current;
-      if (anchor) {
-        const index = findAnchor(rows, anchor);
-        if (index >= 0) {
-          const restored = anchorRestoreScroll({
-            prefixY: prefix[index], anchorOffset: anchor.offset, totalHeight: total, tailExtra, viewportHeight,
-          });
-          programmaticScrollRef.current = restored.y;
-          if (canvas) canvas.style.height = `${total + restored.extra}px`;
-          // eslint-disable-next-line react/set-state-in-effect -- the anchored row no longer needs all of the jump padding
-          if (restored.extra !== tailExtra) setTailExtra(restored.extra);
-          scroller.scrollTop = restored.y;
-          setViewport((current) => current.scrollTop === scroller.scrollTop && current.height === viewportHeight ? current : { scrollTop: scroller.scrollTop, height: viewportHeight });
-          anchorRef.current = anchorAt(rows, prefix, scroller.scrollTop);
-        }
+      const index = anchor ? findAnchor(rows, anchor) : -1;
+      if (anchor && index >= 0) {
+        const restored = anchorRestoreScroll({
+          prefixY: prefix[index], anchorOffset: anchor.offset, totalHeight: total, tailExtra, viewportHeight,
+        });
+        programmaticScrollRef.current = restored.y;
+        if (canvas) canvas.style.height = `${total + restored.extra}px`;
+        // eslint-disable-next-line react/set-state-in-effect -- the anchored row no longer needs all of the jump padding
+        if (restored.extra !== tailExtra) setTailExtra(restored.extra);
+        scroller.scrollTop = restored.y;
+        setViewport((current) => current.scrollTop === scroller.scrollTop && current.height === viewportHeight ? current : { scrollTop: scroller.scrollTop, height: viewportHeight });
+        anchorRef.current = anchorAt(rows, prefix, scroller.scrollTop);
+        prevRowsRef.current = { rows, prefix };
+        return;
+      }
+      if (pinnedDay !== null && scrollToDayTop(pinnedDay)) {
+        prevRowsRef.current = { rows, prefix };
+        return;
       }
     }
     prevRowsRef.current = { rows, prefix };
@@ -909,6 +912,7 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
             event={selectedEvent}
             today={today}
             occurrenceResponses={occurrenceResponses}
+            ownAddresses={ownAddresses}
             inviteResult={resultForMessage(inviteResults, selectedEvent.inviteMessageId)}
             invitePending={!!(selectedEvent.inviteMessageId && invitePending[selectedEvent.inviteMessageId])}
             onEdit={editEventWithData}
@@ -938,6 +942,7 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
               event={mobileEvent}
               today={today}
               occurrenceResponses={occurrenceResponses}
+              ownAddresses={ownAddresses}
               inviteResult={resultForMessage(inviteResults, mobileEvent.inviteMessageId)}
               invitePending={!!(mobileEvent.inviteMessageId && invitePending[mobileEvent.inviteMessageId])}
               onEdit={editEventWithData}

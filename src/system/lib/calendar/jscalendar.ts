@@ -7,6 +7,7 @@ import { legacyRepeatFor, parseRrule } from "@mailflare/plugin-sdk/host/lib/cale
 import { shiftRruleUntil, shiftSeriesTimes } from "./repeat-fields";
 import { dateFromZonedFields, isValidTimeZone, normalizeTimeZone, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { buildVtimezone } from "./vtimezone";
+import { applyOccurrenceOwnAnswer, applyOwnAnswer, occurrenceOwnAnswers, ownAnswerStatus, participantIsOwn, type OwnAnswerStatus } from "./own-answer";
 import {
 	cloneRawComponent, cloneRawItem, editRawProp, firstRawProp, foldLineWithEol, icalPropertyObject, isRawComponent, isRawProp, makeRawComponent,
 	makeRawProp, parseRawCalendar, propText, quoteParam, rawChildren, rawComponentToJCal, rawPropParameters, rawProps, rawPropToJCal,
@@ -907,6 +908,30 @@ export function calendarEventToJscalendar(input: CalendarEventInput, options: Js
 	const organizerUri = organizerAddress ? ensureUri(stripMailto(organizerValue)) : null;
 	if (organizerUri) event.organizerCalendarAddress = organizerUri;
 
+	const invitationRow = {
+		id: master.id,
+		organizer: organizerAddress || master.organizer,
+		responseStatus: master.responseStatus,
+		inviteMessageId: master.inviteMessageId,
+		inviteSender: master.inviteSender,
+		attendees: master.attendees,
+	};
+	const isOrigin = (() => {
+		if (ownAddresses !== undefined) return calendarEventIsOrigin(invitationRow, ownAddresses);
+		const organizer = organizerAddress ? lowerAddress(organizerAddress) : "";
+		if (!organizer) return true;
+		if (master.inviteSender && lowerAddress(master.inviteSender) === organizer) return false;
+		if (master.responseStatus && master.inviteSender) return false;
+		return true;
+	})();
+	const masterAnswer = isOrigin ? null : ownAnswerStatus(master.responseStatus);
+	const occurrenceAnswers = isOrigin ? new Map<number, OwnAnswerStatus>() : occurrenceOwnAnswers({
+		master: invitationRow,
+		overrides: input.davOverrides,
+		occurrenceResponses: input.occurrenceResponses,
+		ownAddresses,
+	});
+
 	const bodyStatus = masterComponent ? STATUS_FROM_ICS[firstPropValue(masterComponent, "STATUS").toUpperCase()] : undefined;
 	const rowStatus = master.eventStatus && ["confirmed", "tentative", "cancelled"].includes(master.eventStatus) ? master.eventStatus : undefined;
 	const status = rowStatus ?? bodyStatus ?? (master.responseStatus === "cancelled" ? "cancelled" : master.responseStatus === "tentative" ? "tentative" : "confirmed");
@@ -932,6 +957,7 @@ export function calendarEventToJscalendar(input: CalendarEventInput, options: Js
 			sentBy: organizerSentBy ?? undefined,
 		});
 	}
+	applyOwnAnswer(masterParticipants, ownAddresses, masterAnswer);
 	if (Object.keys(masterParticipants).length) event.participants = masterParticipants;
 
 	let masterAlerts: Record<string, JscalendarAlert> | null = null;
@@ -1032,6 +1058,7 @@ export function calendarEventToJscalendar(input: CalendarEventInput, options: Js
 			if (isPlainObject(parsed)) overrideParticipants = parsed as Record<string, JscalendarParticipant>;
 		}
 		if (overrideParticipants) {
+			if (!isOrigin) applyOccurrenceOwnAnswer(overrideParticipants, ownAddresses, occurrenceAnswers.get(atMs) ?? null, masterAnswer);
 			const patchParticipants = participantsPatch(masterParticipants, overrideParticipants);
 			if (patchParticipants) patch.participants = patchParticipants;
 		}
@@ -1090,6 +1117,7 @@ export function calendarEventToJscalendar(input: CalendarEventInput, options: Js
 		if (changedStatus) patch.status = changedStatus;
 		const fromComponent = attendeesFromComponent(component).participants;
 		if (Object.keys(fromComponent).length) {
+			if (!isOrigin) applyOccurrenceOwnAnswer(fromComponent, ownAddresses, occurrenceAnswers.get(atMs) ?? null, masterAnswer);
 			const patchParticipants = participantsPatch(masterParticipants, fromComponent);
 			if (patchParticipants) patch.participants = patchParticipants;
 		}
@@ -1236,23 +1264,6 @@ export function calendarEventToJscalendar(input: CalendarEventInput, options: Js
 	}
 	if (includeICalendar) event.iCalendar = doc ? bodyIcalComponent(doc, vevents) : null;
 
-	const isOrigin = (() => {
-		if (ownAddresses !== undefined) {
-			return calendarEventIsOrigin({
-				id: master.id,
-				organizer: organizerAddress || master.organizer,
-				responseStatus: master.responseStatus,
-				inviteMessageId: master.inviteMessageId,
-				inviteSender: master.inviteSender,
-				attendees: master.attendees,
-			}, ownAddresses);
-		}
-		const organizer = organizerAddress ? lowerAddress(organizerAddress) : "";
-		if (!organizer) return true;
-		if (master.inviteSender && lowerAddress(master.inviteSender) === organizer) return false;
-		if (master.responseStatus && master.inviteSender) return false;
-		return true;
-	})();
 	const sequence = isOrigin ? (master.eventSequence ?? 0) : (master.inviteSequence ?? master.eventSequence ?? 0);
 	event.sequence = Number.isInteger(sequence) && sequence >= 0 ? sequence : 0;
 	if (parseOutput) {
@@ -3559,13 +3570,42 @@ function fullRowFields(event: JscalendarEvent, input: CalendarEventInput, option
 	const alerts = isPlainObject(event.alerts) ? event.alerts : {};
 	const status = event.status ?? "confirmed";
 	let responseStatus = master.responseStatus ?? null;
-	const own = new Set((options.ownAddresses ?? input.ownAddresses ?? []).map(lowerAddress));
+	const own = new Set((options.ownAddresses ?? input.ownAddresses ?? []).map(lowerAddress).filter(Boolean));
 	let ownParticipation: string | undefined;
+	let changedOwnParticipation: string | undefined;
 	if (own.size && isPlainObject(event.participants)) {
-		for (const participant of Object.values(participants)) {
-			const email = participant.email ? lowerAddress(participant.email) : participant.calendarAddress ? lowerAddress(participant.calendarAddress) : "";
-			if (email && own.has(email)) ownParticipation = participant.participationStatus;
+		const previousParticipants = options.existing && isPlainObject(options.existing.participants) ? options.existing.participants : null;
+		const previousStatus = new Map<string, string | undefined>();
+		if (previousParticipants) {
+			for (const previous of Object.values(previousParticipants)) {
+				if (!isPlainObject(previous)) continue;
+				const status = typeof previous.participationStatus === "string" ? previous.participationStatus : undefined;
+				for (const value of [previous.email, previous.calendarAddress]) {
+					if (typeof value !== "string" || !value) continue;
+					const address = lowerAddress(value);
+					if (address && !previousStatus.has(address)) previousStatus.set(address, status);
+				}
+			}
 		}
+		for (const participant of Object.values(participants)) {
+			if (!participantIsOwn(participant, own)) continue;
+			const status = participant.participationStatus;
+			ownParticipation = status;
+			if (!previousParticipants) continue;
+			let previousKnown = false;
+			let before: string | undefined;
+			for (const value of [participant.email, participant.calendarAddress]) {
+				if (typeof value !== "string" || !value) continue;
+				const address = lowerAddress(value);
+				if (address && previousStatus.has(address)) {
+					previousKnown = true;
+					before = previousStatus.get(address);
+					break;
+				}
+			}
+			if (previousKnown && status !== before) changedOwnParticipation = status;
+		}
+		if (changedOwnParticipation) ownParticipation = changedOwnParticipation;
 	}
 	if (status === "cancelled") responseStatus = "cancelled";
 	else if (status === "tentative") responseStatus = "tentative";

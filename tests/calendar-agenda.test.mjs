@@ -14,6 +14,7 @@ await build({
 		rows: join(root, "extensions/plugin-app-calendar/src/pages/(calendar)/calendar/agenda-rows.ts"),
 		window: join(root, "extensions/plugin-app-calendar/src/pages/(calendar)/calendar/agenda-window.ts"),
 		invite: join(root, "extensions/plugin-app-calendar/src/pages/(calendar)/calendar/invite-state.ts"),
+		details: join(root, "extensions/plugin-app-calendar/src/pages/(calendar)/calendar/agenda-details-utils.ts"),
 	},
 	outdir: dir,
 	outExtension: { ".js": ".mjs" },
@@ -46,6 +47,8 @@ const {
 	planAgendaNavigation, planAgendaReload, planAgendaRequestFailure, planAgendaVersionChange,
 	planAgendaWindowSuccess, shrinkTailExtra,
 } = windowModule;
+const detailsModule = await import(pathToFileURL(join(dir, "details.mjs")).href);
+const { guestRows, isReceivedInvite, ownInviteAnswer } = detailsModule;
 const inviteModule = await import(pathToFileURL(join(dir, "invite.mjs")).href);
 const {
 	applyInviteOutcome, clearInviteResult, iCloudInvitationLink, inviteStatusView, inviteSuccessMessageKey,
@@ -701,6 +704,108 @@ test("invitation results stay bound to their message id and dismiss or confirm b
 	assert.equal(retryInviteAnswer(unconfirmed.msg_a), "tentative");
 	assert.equal(retryInviteAnswer(both.msg_b), "declined");
 	assert.equal(clearInviteResult(unconfirmed, "msg_missing"), unconfirmed);
+});
+
+test("organized events keep No answer yet for guests without a reply and leave the organizer out", () => {
+	const organized = event({
+		id: "evt_org", title: "Organized", organizer: "mara@example.com",
+		attendees: JSON.stringify(["mara@example.com", "anna@example.org", "ben@example.org", "clara@example.org"]),
+		attendeeResponses: JSON.stringify({ "anna@example.org": "accepted", "ben@example.org": "tentative" }),
+	});
+	const rows = guestRows(organized, JSON.parse(organized.attendees), {}, ["mara@example.com"]);
+	assert.equal(isReceivedInvite(organized, ["mara@example.com"]), false);
+	assert.deepEqual(rows, [
+		{ email: "anna@example.org", answer: "accepted", isOwn: false, delivery: null },
+		{ email: "ben@example.org", answer: "tentative", isOwn: false, delivery: null },
+		{ email: "clara@example.org", answer: "none", isOwn: false, delivery: null },
+	]);
+	assert.equal(ownInviteAnswer(organized, ["mara@example.com"], rows), null);
+});
+
+test("a received invitation shows the user's own responseStatus on their address and excludes the organizer", () => {
+	const received = event({
+		id: "evt_inv", title: "Received", inviteMessageId: "msg_1", organizer: "sara.nabil@example.org",
+		responseStatus: "accepted", attendeeResponses: null,
+		attendees: JSON.stringify(["sara.nabil@example.org", "mara@example.com"]),
+		participants: JSON.stringify({
+			p1: { email: "sara.nabil@example.org", calendarAddress: "mailto:sara.nabil@example.org", participationStatus: "accepted" },
+			p2: { email: "mara@example.com", calendarAddress: "mailto:mara@example.com", participationStatus: "needs-action" },
+		}),
+	});
+	assert.equal(isReceivedInvite(received, ["mara@example.com"]), true);
+	const rows = guestRows(received, JSON.parse(received.attendees), {}, ["MARA@example.com"]);
+	assert.deepEqual(rows, [
+		{ email: "mara@example.com", answer: "accepted", isOwn: true, delivery: null },
+	]);
+	assert.equal(rows.some((row) => row.email === "sara.nabil@example.org"), false);
+	assert.equal(ownInviteAnswer(received, ["mara@example.com"], rows), null);
+	// Without the user's address on the client, the own answer is available as a separate line.
+	const anonymousRows = guestRows(received, JSON.parse(received.attendees), {}, []);
+	assert.equal(anonymousRows.some((row) => row.isOwn), false);
+	assert.equal(ownInviteAnswer(received, [], anonymousRows), "accepted");
+});
+
+test("an imported event with someone else as organizer asks for no own answer", () => {
+  const imported = event({
+    id: "evt_imported", title: "Imported", organizer: "organizer@example.org",
+    inviteMessageId: null, responseStatus: null,
+    attendees: JSON.stringify(["organizer@example.org", "mara@example.com"]),
+  });
+  assert.equal(isReceivedInvite(imported, ["mara@example.com"]), true);
+  assert.equal(ownInviteAnswer(imported, ["mara@example.com"], []), null);
+  assert.equal(ownInviteAnswer(imported, [], []), null);
+});
+
+test("received invitations show known participant answers and no status text for unknown guests", () => {
+	const received = event({
+		id: "evt_inv2", title: "Received answers", inviteMessageId: "msg_2", organizer: "sara.nabil@example.org",
+		responseStatus: "tentative", attendeeResponses: null,
+		attendees: JSON.stringify([
+			"sara.nabil@example.org", "mara@example.com", "anna@example.org", "ben@example.org",
+			"clara@example.org", "dora@example.org", "erin@example.org",
+		]),
+		participants: JSON.stringify({
+			p1: { email: "sara.nabil@example.org", participationStatus: "accepted" },
+			p2: { calendarAddress: "mailto:mara@example.com", participationStatus: "accepted" },
+			p3: { calendarAddress: "mailto:anna@example.org", participationStatus: "accepted" },
+			p4: { email: "ben@example.org", participationStatus: "declined" },
+			p5: { email: "clara@example.org", participationStatus: "tentative" },
+			p6: { email: "dora@example.org", participationStatus: "needs-action" },
+		}),
+	});
+	const rows = guestRows(received, JSON.parse(received.attendees), {}, ["mara@example.com"]);
+	assert.deepEqual(rows, [
+		{ email: "mara@example.com", answer: "tentative", isOwn: true, delivery: null },
+		{ email: "anna@example.org", answer: "accepted", isOwn: false, delivery: null },
+		{ email: "ben@example.org", answer: "declined", isOwn: false, delivery: null },
+		{ email: "clara@example.org", answer: "tentative", isOwn: false, delivery: null },
+		{ email: "dora@example.org", answer: null, isOwn: false, delivery: null },
+		{ email: "erin@example.org", answer: null, isOwn: false, delivery: null },
+	]);
+});
+
+test("received invitations match the user's alias address and never guess the own row by position", () => {
+	const attendees = ["sara.nabil@example.org", "anna@example.org", "mara+events@example.com", "ben@example.org"];
+	const received = event({
+		id: "evt_alias", title: "Alias", inviteMessageId: "msg_alias", organizer: "sara.nabil@example.org",
+		responseStatus: "accepted", attendeeResponses: null, attendees: JSON.stringify(attendees),
+		participants: JSON.stringify({
+			p1: { email: "sara.nabil@example.org", participationStatus: "accepted" },
+			p2: { email: "anna@example.org", participationStatus: "declined" },
+			p3: { email: "mara+events@example.com", participationStatus: "needs-action" },
+		}),
+	});
+	const rows = guestRows(received, attendees, {}, ["mara@example.com", "MARA+EVENTS@example.com"]);
+	assert.deepEqual(rows, [
+		{ email: "anna@example.org", answer: "declined", isOwn: false, delivery: null },
+		{ email: "mara+events@example.com", answer: "accepted", isOwn: true, delivery: null },
+		{ email: "ben@example.org", answer: null, isOwn: false, delivery: null },
+	]);
+	assert.equal(ownInviteAnswer(received, ["mara@example.com", "MARA+EVENTS@example.com"], rows), null);
+	// The primary address alone does not match the alias row; the fallback line still shows the answer.
+	const withoutAlias = guestRows(received, attendees, {}, ["mara@example.com"]);
+	assert.equal(withoutAlias.some((row) => row.isOwn), false);
+	assert.equal(ownInviteAnswer(received, ["mara@example.com"], withoutAlias), "accepted");
 });
 
 test("dateOfDayNumber returns a local noon of the same civil day", () => {

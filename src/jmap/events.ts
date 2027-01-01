@@ -283,6 +283,8 @@ export async function loadCalendarEventBundles(
 				overrides: [...davOverrides, ...occurrenceOverrides.map((override) => occurrenceOverrideRow(row, override as never))],
 				userZone: context.accountTimeZone,
 				resource: { id: row.id, name: stored.name ?? `${row.id}.ics`, uid: stored.uid ?? calendarEventUid(row, stored.uid) },
+				ownAddresses: context.ownAddresses,
+				occurrenceResponses: respByEvent.get(row.id) ?? [],
 			})
 			: { body: null, source: "rows" as const };
 		byId.set(row.id, {

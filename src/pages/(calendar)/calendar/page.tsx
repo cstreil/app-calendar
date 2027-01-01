@@ -24,6 +24,7 @@ import type { CalendarRepeat } from "@mailflare/plugin-sdk/host/lib/calendar/typ
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { folderColorKeys } from "@mailflare/plugin-sdk/host/lib/folders/color-keys";
 import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
+import { useMailboxSenderOptions } from "@mailflare/plugin-sdk/host/components/use-mailbox-sender-options";
 import { useVisibleApps } from "@mailflare/plugin-sdk/host/plugins/use-visible-apps";
 import { useSidebar } from "@mailflare/plugin-sdk/host/components/sidebar-state";
 import { UpcomingSidebar } from "../upcoming-sidebar";
@@ -216,7 +217,24 @@ export default function CalendarPage() {
   }
   const router = useRouter();
   const eventFromUrl = useSearchParams().get("event");
-  const { selectedMailbox } = useSelectedMailbox();
+  const { selectedMailbox, mailboxes } = useSelectedMailbox();
+  const senderMailboxes = useMailboxSenderOptions(mailboxes, mailboxes.length > 0);
+  const ownAddresses = useMemo(() => {
+    const addresses = new Set<string>();
+    const add = (address: string | null | undefined) => {
+      const normalized = (address ?? "").trim().replace(/^mailto:/i, "").trim().toLowerCase();
+      if (normalized) addresses.add(normalized);
+    };
+    for (const mailbox of senderMailboxes) {
+      add(`${mailbox.localPart}@${mailbox.hostname}`);
+      if (mailbox.senderAddresses?.length) for (const address of mailbox.senderAddresses) add(address);
+    }
+    if (selectedMailbox) {
+      add(`${selectedMailbox.localPart}@${selectedMailbox.hostname}`);
+      if (selectedMailbox.senderAddresses?.length) for (const address of selectedMailbox.senderAddresses) add(address);
+    }
+    return [...addresses];
+  }, [senderMailboxes, selectedMailbox]);
   // Invitations go out by mail, so with the Email app off the guest field is not offered (guests already on an event stay).
   const visibleApps = useVisibleApps();
   const canInvite = visibleApps === null || visibleApps.some((app) => app.id === "app-email");
@@ -833,6 +851,7 @@ export default function CalendarPage() {
               today={today}
               currentTime={currentTime}
               eventsVersion={eventsVersion}
+              ownAddresses={ownAddresses}
               eventFromUrl={eventFromUrl}
               onEventOpened={() => router.replace("/calendar")}
               onTopDayChange={setVisibleDate}

@@ -5,21 +5,22 @@ import { Button } from "@mailflare/plugin-sdk/host/design-system";
 import {
   AlignLeft, Bell, CalendarClock, Edit04, ExternalLink, MapPin, Trash2, UsersRound, Video,
 } from "@mailflare/plugin-sdk/host/components/icons";
-import { displayStoredAttendee, displayStoredAttendees } from "../../../system/lib/calendar/stored-attendees";
+import { displayStoredAttendee, readStoredAttendees } from "../../../system/lib/calendar/stored-attendees";
 import { isPendingInvite } from "./utils";
 import type { CalendarOccurrenceResponse } from "./utils";
 import type { CalendarEvent } from "./types";
 import { InviteResponseButtons, InviteResponseStatus } from "./invite-response";
 import type { InviteAnswer, StoredInviteResult } from "./invite-state";
 import {
-  eventReminderText, eventRepeatText, eventScheduleText, guestRows, linkifyText, splitMeetingLink,
-  type GuestAnswer,
+  eventReminderText, eventRepeatText, eventScheduleText, guestRows, linkifyText, ownInviteAnswer,
+  splitMeetingLink, type GuestAnswer,
 } from "./agenda-details-utils";
 
 const answerClass: Record<GuestAnswer, string> = {
   accepted: "text-success-accent",
   tentative: "text-warning",
   declined: "text-fg-muted",
+  "needs-action": "text-fg-muted",
   none: "text-fg-subtle",
 };
 
@@ -38,6 +39,7 @@ export function AgendaDetails({
   event,
   today,
   occurrenceResponses,
+  ownAddresses,
   variant = "pane",
   inviteResult,
   invitePending,
@@ -50,6 +52,7 @@ export function AgendaDetails({
   event: CalendarEvent;
   today: Date;
   occurrenceResponses: Record<string, CalendarOccurrenceResponse[]>;
+  ownAddresses: readonly string[];
   variant?: "pane" | "dialog";
   inviteResult: StoredInviteResult | null;
   invitePending: boolean;
@@ -63,8 +66,8 @@ export function AgendaDetails({
   const openInvitation = isPendingInvite(event);
   const inviteMessageId = event.inviteMessageId ?? null;
   const boundResult = inviteResult?.messageId === inviteMessageId ? inviteResult : null;
-  const attendees = displayStoredAttendees(event.attendees);
-  const guests = guestRows(event, attendees, occurrenceResponses);
+  const guests = guestRows(event, readStoredAttendees(event.attendees), occurrenceResponses, ownAddresses);
+  const ownAnswer = ownInviteAnswer(event, ownAddresses, guests);
   const { notes, url: meetingUrl } = splitMeetingLink(event.description);
   const schedule = eventScheduleText(event, t, today);
   const repeat = eventRepeatText(event, t);
@@ -74,6 +77,7 @@ export function AgendaDetails({
     accepted: t("invite.acceptedLabel"),
     tentative: t("invite.maybe"),
     declined: t("invite.declinedLabel"),
+    "needs-action": t("invite.needsConfirmation"),
     none: t("calendar.agenda.noAnswer"),
   };
 
@@ -166,6 +170,19 @@ export function AgendaDetails({
             </section>
           )}
 
+          {!openInvitation && inviteMessageId && (
+            <div>
+              <a href={`/inbox/${inviteMessageId}`} className="text-sm font-medium text-accent-strong hover:underline">{t("invite.openMessage")}</a>
+            </div>
+          )}
+
+          {ownAnswer && (
+            <p className="m-0 text-sm text-fg-body">
+              <span className="text-fg-muted">{t("calendar.agenda.yourAnswer")}: </span>
+              <span className={`font-medium ${answerClass[ownAnswer]}`}>{answerLabels[ownAnswer]}</span>
+            </p>
+          )}
+
           {guests.length > 0 && (
             <section className="space-y-2">
               <h3 className="m-0 text-sm font-semibold text-fg">{t("calendar.agenda.guests")}</h3>
@@ -173,7 +190,9 @@ export function AgendaDetails({
                 {guests.map((guest) => (
                   <li key={guest.email} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-sm">
                     <span className="min-w-0 break-words text-fg-body">{displayStoredAttendee(guest.email)}</span>
-                    <span className={`shrink-0 text-xs font-medium ${answerClass[guest.answer]}`}>{answerLabels[guest.answer]}</span>
+                    {guest.answer !== null && (
+                      <span className={`shrink-0 text-xs font-medium ${answerClass[guest.answer]}`}>{answerLabels[guest.answer]}</span>
+                    )}
                     {guest.delivery && (
                       <span className="w-full text-xs text-warning">
                         {guest.delivery === "unknown" ? t("calendar.deliveryUnknown") : t("calendar.deliveryNotDelivered")}

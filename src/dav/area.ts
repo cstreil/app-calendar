@@ -1,4 +1,6 @@
 import { and } from "drizzle-orm";
+import { getDb } from "@mailflare/plugin-sdk/host/db";
+import { listOwnAddresses } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
 import { validTimeZone } from "../system/lib/calendar/feed";
 import { calendarCollectionId, etagSeqs } from "@mailflare/plugin-sdk/host/lib/dav/changes";
 import { collectionPath, etagOf, memberResponse, type DavContext, type Member } from "@mailflare/plugin-sdk/host/lib/dav/collections";
@@ -59,6 +61,31 @@ function parseCalendarFilter(root: DavElement): CalendarQuery | null | "invalid"
 }
 
 
+const ownAddressesCache = new WeakMap<object, Promise<string[]>>();
+
+async function ownAddressesForUser(ctx: DavContext): Promise<string[]> {
+	const addresses = await listOwnAddresses(getDb(ctx.env), ctx.userId);
+	if (ctx.email) addresses.add(ctx.email.trim().toLowerCase());
+	return [...addresses].sort();
+}
+
+/** Own addresses are only needed when a resource carries attendees or participants. */
+function ownAddressesFor(ctx: DavContext, resources: CalendarResource[]): Promise<string[]> | null {
+	const needsOwn = (row: { attendees?: string | null; participants?: string | null }) =>
+		(typeof row.attendees === "string" && !!row.attendees.trim() && row.attendees.trim() !== "[]")
+		|| (typeof row.participants === "string" && !!row.participants.trim() && row.participants.trim() !== "null");
+	if (!resources.some((resource) => isDavMaster(resource) && (needsOwn(resource.master) || resource.overrides.some((row) => needsOwn(row))))) return null;
+	const key = ctx.request ?? ctx;
+	const cached = ownAddressesCache.get(key);
+	if (cached) return cached;
+	const pending = ownAddressesForUser(ctx);
+	ownAddressesCache.set(key, pending);
+	pending.catch(() => {
+		if (ownAddressesCache.get(key) === pending) ownAddressesCache.delete(key);
+	});
+	return pending;
+}
+
 export function calendarMember(resource: CalendarResource, seqs: Map<string, number>, userZone?: string | null): Member {
 	const updatedAt = resourceUpdatedAt(resource);
 	const once = <T,>(make: () => T) => {
@@ -82,8 +109,9 @@ const wantsCalendarBody = (wanted: DavElement | undefined) => wanted?.name === "
 export async function* respondCalendar(ctx: DavContext, resources: CalendarResource[], seqs: Map<string, number>, wanted: DavElement | undefined): AsyncGenerator<DavResponse[]> {
 	if (!resources.length) yield [];
 	const bodies = wantsCalendarBody(wanted);
+	const ownAddresses = bodies ? await ownAddressesFor(ctx, resources) : undefined;
 	for (const plan of planCalendarChunks(resources)) {
-		if (bodies) await withStored(ctx.env, ctx.userId, plan, ctx.timeZone);
+		if (bodies) await withStored(ctx.env, ctx.userId, plan, ctx.timeZone, ownAddresses);
 		yield await Promise.all(plan.map((resource) => memberResponse("calendars", ctx, calendarMember(resource, seqs, ctx.timeZone), wanted)));
 		releaseStored(plan);
 	}
@@ -207,8 +235,11 @@ const adapter: DavAreaAdapter = {
 		return this.loadMeta(ctx, name);
 	},
 	async loadMeta(ctx, name) {
-		const [resource] = await loadCalendarByNames(ctx.env, ctx.userId, [name], true, ctx.request, ctx.timeZone);
-		return resource ? calendarMember(resource, await etagSeqs(ctx.env, calendarCollectionId(ctx.userId), [resource.id]), ctx.timeZone) : null;
+		const [resource] = await loadCalendarByNames(ctx.env, ctx.userId, [name], false, ctx.request);
+		if (!resource) return null;
+		const ownAddresses = ownAddressesFor(ctx, [resource]);
+		await withStored(ctx.env, ctx.userId, [resource], ctx.timeZone, await ownAddresses);
+		return calendarMember(resource, await etagSeqs(ctx.env, calendarCollectionId(ctx.userId), [resource.id]), ctx.timeZone);
 	},
 	multigetSize: CALENDAR_CHUNK,
 	async *multiget(ctx, names, wanted, found) {
@@ -220,7 +251,7 @@ const adapter: DavAreaAdapter = {
 	query: calendarQuery,
 	liveNames: liveCalendarNames,
 	hiddenNames: hiddenCalendarNames,
-	put: (ctx, name, request, own) => putCalendarResource(ctx, name, request, own.addresses),
+	put: (ctx, name, request, own) => putCalendarResource(ctx, name, request, () => ownAddressesForUser(ctx), own.addresses),
 	remove: deleteCalendarResource,
 };
 

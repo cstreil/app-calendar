@@ -1,6 +1,6 @@
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
-import { calendarEvents, calendarEventOverrides, davCalendarObjects } from "@mailflare/plugin-sdk/host/db/schema";
+import { calendarEvents, calendarEventOverrides, calendarOccurrenceResponses, davCalendarObjects } from "@mailflare/plugin-sdk/host/db/schema";
 import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 import { parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
 import { OFF_CALENDAR_RESPONSES } from "@mailflare/plugin-sdk/host/lib/calendar/response-status";
@@ -170,16 +170,27 @@ export async function withOverrides(env: Env, userId: string, resources: Calenda
  * Attach the canonical body (decideCalendarBody) for the DAV-written resources whose bodies are answered, using the
  * same stored-vs-rows decision as JMAP. Kept apart from withOverrides because only answered resources need bodies.
  */
-export async function withStored(env: Env, userId: string, resources: CalendarResource[], userZone?: string | null): Promise<CalendarResource[]> {
+export async function withStored(env: Env, userId: string, resources: CalendarResource[], userZone?: string | null, ownAddresses?: readonly string[] | null): Promise<CalendarResource[]> {
 	const byId = new Map(resources.filter(isDavMaster).map((resource) => [resource.id, resource]));
 	const ids = [...byId.keys()];
 	for (let i = 0; i < ids.length; i += OVERRIDE_CHUNK) {
-		const rows = await getDb(env).select({ id: davCalendarObjects.id, body: davCalendarObjects.body, rowsHash: davCalendarObjects.rowsHash }).from(davCalendarObjects).where(and(eq(davCalendarObjects.userId, userId), inArray(davCalendarObjects.id, ids.slice(i, i + OVERRIDE_CHUNK))));
+		const chunk = ids.slice(i, i + OVERRIDE_CHUNK);
+		const [rows, responseRows] = await Promise.all([
+			getDb(env).select({ id: davCalendarObjects.id, body: davCalendarObjects.body, rowsHash: davCalendarObjects.rowsHash }).from(davCalendarObjects).where(and(eq(davCalendarObjects.userId, userId), inArray(davCalendarObjects.id, chunk))),
+			getDb(env).select({ eventId: calendarOccurrenceResponses.eventId, occurrenceMs: calendarOccurrenceResponses.occurrenceMs, guest: calendarOccurrenceResponses.guest, status: calendarOccurrenceResponses.status, updatedAt: calendarOccurrenceResponses.updatedAt }).from(calendarOccurrenceResponses).where(inArray(calendarOccurrenceResponses.eventId, chunk)),
+		]);
+		const responsesByEvent = new Map<string, typeof responseRows>();
+		for (const response of responseRows) {
+			const list = responsesByEvent.get(response.eventId) ?? [];
+			list.push(response);
+			responsesByEvent.set(response.eventId, list);
+		}
 		for (const row of rows) {
 			const resource = byId.get(row.id)!;
 			const decision = await decideCalendarBody({
 				storedBody: row.body, storedRowsHash: row.rowsHash ?? null, master: resource.master, overrides: resource.overrides, userZone,
-				resource: { id: resource.id, name: resource.name, uid: resource.uid },
+				resource: { id: resource.id, name: resource.name, uid: resource.uid }, ownAddresses,
+				occurrenceResponses: responsesByEvent.get(row.id) ?? [],
 			});
 			if (decision.body !== null) resource.stored = { body: decision.body };
 		}

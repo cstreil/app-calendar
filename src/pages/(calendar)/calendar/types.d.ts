@@ -31,6 +31,8 @@ export type CalendarEvent = {
   inviteMessageId?: string | null;
   /** JSON map of guest address to accepted, tentative or declined. */
   attendeeResponses?: string | null;
+  /** JSCalendar participant map with calendarAddress and participationStatus (organizer and guests). */
+  participants?: string | null;
   organizer?: string | null;
   /** Last invitation delivery state per guest address, persisted on the event and merged from the outbox. */
   inviteStatuses?: Record<string, { state: "pending" | "sent" | "refused" | "unknown" | "expired"; revision?: number; updatedAt?: number }>;

@@ -48,11 +48,33 @@ const clip = (value: string, max: number) => (value.length > max ? value.slice(0
 const text = (event: Component, name: string) => unescapeText(firstProp(event, name)?.value ?? "").trim();
 const inRange = (date: Date) => date.getUTCFullYear() >= MIN_YEAR && date.getUTCFullYear() <= MAX_YEAR;
 
+export type CalendarParseOptions = {
+	/** Account, own mailboxes and aliases; decides whether the organizer is external. */
+	personalAddresses?: readonly string[];
+	/** The answer stored on the row, to pick the own ATTENDEE line that changed. */
+	previousMasterStatus?: string | null;
+	/** The answer stored on each occurrence row, keyed by recurrence start ms. */
+	previousOverrideStatuses?: ReadonlyMap<number, string | null>;
+};
+
+type OwnPartstat = (typeof PARTSTATS)[string];
+
+/**
+ * The own PARTSTAT to record when several own addresses may be invited: an answer that differs from the previous one,
+ * else the previous answer while a line still carries it (an unanswered second address never resets it), else what the
+ * lines say.
+ */
+function selectOwnStatus(statuses: readonly (OwnPartstat | undefined)[], previousStatus: string | null): OwnPartstat | undefined {
+	const previous = previousStatus?.trim().toLowerCase() || null;
+	const answers = statuses.filter((status) => status !== undefined && status !== "needs-action");
+	return answers.find((status) => status !== previous) ?? answers[0] ?? statuses.find((status) => status !== undefined);
+}
+
 /**
  * The columns one VEVENT maps to (spec 7.2), or null when its times cannot be read. Floating and all-day times are read in
- * `userZone`. `addresses` are the user's own, to tell their ATTENDEE line from the guests'.
+ * `userZone`. `addresses` are all the user's own, to find their ATTENDEE line; `personal` decides an external organizer.
  */
-function mapEvent(event: Component, userZone: string, addresses: Set<string>): EventFields | null {
+function mapEvent(event: Component, userZone: string, addresses: Set<string>, personal: Set<string>, previousStatus: string | null): EventFields | null {
 	const startProperty = firstProp(event, "DTSTART");
 	const start = startProperty && parseIcsDate(startProperty, userZone);
 	if (!start || !inRange(start.date)) return null;
@@ -69,7 +91,7 @@ function mapEvent(event: Component, userZone: string, addresses: Set<string>): E
 	const organizer = mailto(firstProp(event, "ORGANIZER")?.value ?? "");
 	const guests: string[] = [];
 	const responses: Record<string, string> = {};
-	let own: (typeof PARTSTATS)[string] | undefined;
+	const ownStatuses: (OwnPartstat | undefined)[] = [];
 	for (const property of event.props) {
 		if (property.name !== "ATTENDEE" || guests.length >= MAX_ATTENDEES) continue;
 		const address = mailto(property.value);
@@ -77,9 +99,10 @@ function mapEvent(event: Component, userZone: string, addresses: Set<string>): E
 		guests.push(address);
 		const status = PARTSTATS[(property.params.PARTSTAT ?? "").toUpperCase()];
 		if (status && status !== "needs-action") responses[address] = status;
-		if (addresses.has(address)) own = status;
+		if (addresses.has(address)) ownStatuses.push(status);
 	}
-	const external = organizer && isDavAddress(organizer) && !addresses.has(organizer);
+	const own = selectOwnStatus(ownStatuses, previousStatus);
+	const external = organizer && isDavAddress(organizer) && !personal.has(organizer);
 	const status = (firstProp(event, "STATUS")?.value ?? "").trim().toUpperCase();
 	const classValue = (firstProp(event, "CLASS")?.value ?? "").trim().toUpperCase();
 	const transp = (firstProp(event, "TRANSP")?.value ?? "").trim().toUpperCase();
@@ -145,7 +168,7 @@ const refuse = (error: CalendarRefusal) => ({ error }) as const;
  * the Windows table and Intl. RRULE parts outside the supported subset leave a single occurrence (the body keeps the rule);
  * RDATE and VALARM stay in the body.
  */
-export function parseCalendarObject(body: string, userZone: string | null | undefined, ownAddresses: string[]): ParsedCalendarObject | { error: CalendarRefusal } {
+export function parseCalendarObject(body: string, userZone: string | null | undefined, ownAddresses: string[], options: CalendarParseOptions = {}): ParsedCalendarObject | { error: CalendarRefusal } {
 	const calendar = readComponent(body, "VCALENDAR");
 	if (!calendar) return refuse("valid-calendar-object-resource");
 	if (firstProp(calendar, "METHOD")) return refuse("valid-calendar-object-resource");
@@ -162,25 +185,31 @@ export function parseCalendarObject(body: string, userZone: string | null | unde
 
 	const zone = normalizeTimeZone(userZone);
 	const addresses = new Set(ownAddresses.map((address) => address.toLowerCase()));
+	const personal = new Set((options.personalAddresses ?? ownAddresses).map((address) => address.toLowerCase()));
+	const previousMaster = options.previousMasterStatus ?? null;
 	let master: MasterFields | null = null;
 	const overrides: OverrideFields[] = [];
 	const seen = new Set<number>();
 	let masterEvent: Component | undefined;
 	for (const event of events) {
-		const fields = mapEvent(event, zone, addresses);
-		if (!fields) return refuse("valid-calendar-object-resource");
 		const recurrence: ContentLine | undefined = firstProp(event, "RECURRENCE-ID");
+		let at: Date | undefined;
+		if (recurrence) {
+			at = parseIcsDate(recurrence, zone)?.date;
+			if (!at || seen.has(at.getTime())) return refuse("valid-calendar-object-resource");
+			seen.add(at.getTime());
+		}
+		const previous = at ? options.previousOverrideStatuses?.get(at.getTime()) ?? previousMaster : previousMaster;
+		const fields = mapEvent(event, zone, addresses, personal, previous);
+		if (!fields) return refuse("valid-calendar-object-resource");
 		if (!recurrence) {
 			if (master) return refuse("valid-calendar-object-resource");
 			masterEvent = event;
 			master = { ...fields, ...mapRepeat(firstProp(event, "RRULE")?.value, fields), excludedOccurrences: [] };
 			continue;
 		}
-		const at = parseIcsDate(recurrence, zone)?.date;
-		if (!at || seen.has(at.getTime())) return refuse("valid-calendar-object-resource");
-		seen.add(at.getTime());
 		// A cancelled occurrence is only an exclusion: it has no row of its own.
-		if (fields.responseStatus !== "cancelled") overrides.push({ ...fields, recurrenceId: at });
+		if (fields.responseStatus !== "cancelled") overrides.push({ ...fields, recurrenceId: at! });
 	}
 	if (!master) {
 		// A resource with only overrides (an invitation to one occurrence): the master is built from the first one and repeats `none`.
