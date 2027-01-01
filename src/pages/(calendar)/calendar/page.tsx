@@ -31,6 +31,7 @@ import { DayEvents } from "./day-events";
 import { MonthGrid } from "./month-grid";
 import { CalendarSubscribeDialog } from "./subscribe-dialog";
 import { InviteResponseDialog } from "./invite-response-dialog";
+import { AgendaView, type AgendaViewHandle } from "./agenda-view";
 import { newVideoRequestId, useVideoCallsReady, VideoCallToggle } from "./video-call";
 import type { CalendarEvent, CalendarView, EventDragPreview, EventResizeEdge, EventResizeSession } from "./types";
 import {
@@ -53,7 +54,6 @@ const getServerHeaderSlot = () => null;
 export default function CalendarPage() {
   const { t } = useLanguage();
   const [events, setEvents] = useState<CalendarEvent[]>([]);
-  const [loading, setLoading] = useState(true);
   const [eventsVersion, setEventsVersion] = useState(0);
   const [currentTime, setCurrentTime] = useState(() => Date.now());
   const [visibleDate, setVisibleDate] = useState(() => new Date());
@@ -61,12 +61,16 @@ export default function CalendarPage() {
   const [view, setView] = useState<CalendarView>(() => {
     try {
       const saved = window.localStorage.getItem("mailflare.calendar.view");
-      if (saved === "month" || saved === "week" || saved === "day") return saved;
+      if (saved === "month" || saved === "week" || saved === "day" || saved === "agenda") return saved;
     } catch { /* storage can be blocked; the default view is fine */ }
     return "week";
   });
+  // The agenda loads its own days and shows its own loading state.
+  const [loading, setLoading] = useState(() => view !== "agenda");
   const [pendingInvite, setPendingInvite] = useState<CalendarEvent | null>(null);
+  const agendaRef = useRef<AgendaViewHandle | null>(null);
   function chooseView(next: CalendarView) {
+    if (next === "agenda" && view !== "agenda") setVisibleDate(new Date());
     setView(next);
     try { window.localStorage.setItem("mailflare.calendar.view", next); } catch { /* not remembered */ }
   }
@@ -265,10 +269,28 @@ export default function CalendarPage() {
   const [loadingFor, setLoadingFor] = useState({ today, visibleDate, view, eventsVersion, t });
   if (loadingFor.today !== today || loadingFor.visibleDate !== visibleDate || loadingFor.view !== view || loadingFor.eventsVersion !== eventsVersion || loadingFor.t !== t) {
     setLoadingFor({ today, visibleDate, view, eventsVersion, t });
-    setLoading(true);
+    setLoading(view !== "agenda");
   }
 
+  // Outbox failures refresh on a saved change, a language change, a view change and moving days
+  // in month/week/day; scrolling the agenda day by day does not refetch them.
+  const outboxRefreshKey = view === "agenda" ? "agenda" : `${view}:${dateKey(visibleDate)}`;
   useEffect(() => {
+    if (!outboxRefreshKey) return;
+    let active = true;
+    void authFetch("/api/calendar/outbox/failures")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: unknown) => {
+        const failures = (data as { failures?: Array<{ id: string; eventId: string; recipient: string; status: string; title: string }> } | null)?.failures;
+        if (active && failures) setCancelledFailures(failures);
+      })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, [eventsVersion, t, outboxRefreshKey]);
+
+  useEffect(() => {
+    // The agenda loads its own 28-day steps around today; the other views ask for their visible range.
+    if (view === "agenda") return;
     let active = true;
     const monthDates = view === "month" ? monthGridDates(visibleDate) : null;
     const start = new Date(Math.min(today.getTime(), weekStart.getTime(), startOfDay(visibleDate).getTime(), monthDates?.[0].getTime() ?? Infinity));
@@ -280,24 +302,19 @@ export default function CalendarPage() {
       })
       .then((data) => {
         if (!active) return;
-        const overrides = toCalendarOverrides(data.overrides);
-        overridesRef.current = overrides;
+        const loadedOverrides = toCalendarOverrides(data.overrides);
+        overridesRef.current = loadedOverrides;
         setOccurrenceResponses(data.occurrenceResponses ?? {});
-        setEvents(expandCalendarEvents(data.events ?? [], start, end, overrides));
+        setEvents(expandCalendarEvents(data.events ?? [], start, end, loadedOverrides));
       })
       .catch(() => { if (active) toast.error(t("calendar.loadFailed")); })
       .finally(() => { if (active) setLoading(false); });
-    void authFetch("/api/calendar/outbox/failures")
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data: unknown) => {
-        const failures = (data as { failures?: Array<{ id: string; eventId: string; recipient: string; status: string; title: string }> } | null)?.failures;
-        if (active && failures) setCancelledFailures(failures);
-      })
-      .catch(() => undefined);
     return () => { active = false; };
   }, [today, visibleDate, weekStart, view, eventsVersion, t]);
 
   useEffect(() => {
+    // In the agenda the list opens linked events from its own loaded data.
+    if (view === "agenda") return;
     if (!eventFromUrl) { openedEventFromUrl.current = null; return; }
     if (openedEventFromUrl.current === eventFromUrl) return;
     const event = events.find((item) => item.id === eventFromUrl);
@@ -306,7 +323,7 @@ export default function CalendarPage() {
     editEvent(event);
     // Drop the param so picking the same event again re-opens it.
     router.replace("/calendar");
-  }, [events, eventFromUrl]);
+  }, [events, eventFromUrl, view]);
 
   function openNewEvent(day = visibleDate, startAt?: Date) {
     const start = startAt ? new Date(startAt) : defaultCalendarStart(day);
@@ -493,9 +510,11 @@ export default function CalendarPage() {
     }
   }
 
-  async function deleteEvent(id: string) {
-    const recurring = editing && editing.repeat !== "none";
-    if (!await confirmDestructive(recurring ? t("calendar.deleteFuture") : t("calendar.deleteEvent"))) return;
+  async function deleteEvent(id: string, target?: CalendarEvent): Promise<boolean> {
+    const source = target ?? editing;
+    const recurring = !!source && source.repeat !== "none";
+    const message = recurring ? t("calendar.deleteFuture") : t("calendar.deleteEvent");
+    if (!await confirmDestructive(target ? { title: target.title, message } : message)) return false;
     setPendingAction(id);
     try {
       const effectiveFrom = recurring ? new Date().toISOString() : undefined;
@@ -507,12 +526,14 @@ export default function CalendarPage() {
         if (result.inviteErrors?.length) toast.error(t("compose.error.sendFailed"));
         setEventsVersion((version) => version + 1);
         setClosingEventEditor(true);
-      } else {
-        const result = (await response.json()) as { error?: string };
-        toast.error(result.error ?? t("calendar.deleteFailed"));
+        return true;
       }
+      const result = (await response.json()) as { error?: string };
+      toast.error(result.error ?? t("calendar.deleteFailed"));
+      return false;
     } catch {
       toast.error(t("calendar.deleteFailed"));
+      return false;
     } finally {
       setPendingAction(null);
     }
@@ -739,7 +760,7 @@ export default function CalendarPage() {
                     const outsideMonth = dateKey(day).slice(0, 7) !== dateKey(pickerMonth).slice(0, 7);
                     return (
                       <button key={dateKey(day)} type="button" aria-label={formatUserDate(day, { weekday: "long", month: "long", day: "numeric", year: "numeric" })} aria-pressed={selected}
-                        onClick={() => { setVisibleDate(day); setMonthPickerOpen(false); }}
+                        onClick={() => { if (view === "agenda") agendaRef.current?.scrollToDay(day); else setVisibleDate(day); setMonthPickerOpen(false); }}
                         className={clsx("mx-auto my-0.5 flex h-11 w-11 items-center justify-center rounded-full text-base font-medium hover:bg-neutral-200/80",
                           selected ? "bg-blue-600 text-white hover:bg-blue-600" : isToday ? "bg-neutral-200 text-neutral-900" : outsideMonth ? "text-neutral-500" : "text-neutral-900")}>
                         {formatUserDate(day, { day: "numeric" })}
@@ -753,9 +774,9 @@ export default function CalendarPage() {
           </div>
           </div>
           <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-            <button type="button" aria-label={t(`calendar.previousView.${view}`)} onClick={() => setVisibleDate(view === "month" ? addMonths(visibleDate, -1) : addDays(visibleDate, view === "week" ? -7 : -1))} className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-neutral-600 hover:bg-neutral-50"><ChevronLeft className="h-5 w-5" /></button>
-            <button type="button" aria-label={t(`calendar.nextView.${view}`)} onClick={() => setVisibleDate(view === "month" ? addMonths(visibleDate, 1) : addDays(visibleDate, view === "week" ? 7 : 1))} className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-neutral-600 hover:bg-neutral-50"><ChevronRight className="h-5 w-5" /></button>
-            <button type="button" onClick={() => setVisibleDate(new Date())} className="h-10 rounded-full max-md:hidden bg-white px-4 text-sm font-medium text-neutral-700 hover:bg-neutral-50">{t("calendar.today")}</button>
+            <button type="button" aria-label={t(`calendar.previousView.${view === "agenda" ? "week" : view}`)} onClick={() => { if (view === "agenda") agendaRef.current?.scrollByDays(-7); else setVisibleDate(view === "month" ? addMonths(visibleDate, -1) : addDays(visibleDate, view === "week" ? -7 : -1)); }} className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-neutral-600 hover:bg-neutral-50"><ChevronLeft className="h-5 w-5" /></button>
+            <button type="button" aria-label={t(`calendar.nextView.${view === "agenda" ? "week" : view}`)} onClick={() => { if (view === "agenda") agendaRef.current?.scrollByDays(7); else setVisibleDate(view === "month" ? addMonths(visibleDate, 1) : addDays(visibleDate, view === "week" ? 7 : 1)); }} className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-neutral-600 hover:bg-neutral-50"><ChevronRight className="h-5 w-5" /></button>
+            <button type="button" onClick={() => { if (view === "agenda") agendaRef.current?.scrollToToday(); else setVisibleDate(new Date()); }} className="h-10 rounded-full max-md:hidden bg-white px-4 text-sm font-medium text-neutral-700 hover:bg-neutral-50">{t("calendar.today")}</button>
             <div className="ml-1 flex items-center max-md:ml-0">
               <Button disabled={pendingAction !== null} onClick={() => openNewEvent()} aria-label={t("calendar.newEvent")} className={clsx("h-10 w-10 rounded-l-full rounded-r-none bg-blue-600 px-0 text-white hover:bg-blue-500 sm:w-auto sm:pl-4 sm:pr-3")}><Plus className="h-5 w-5" /><span className="hidden sm:inline">{t("calendar.newEvent")}</span></Button>
               <DropdownMenu.Root>
@@ -768,7 +789,7 @@ export default function CalendarPage() {
                     <DropdownMenu.Item onSelect={() => setSubscribeOpen(true)} className="cursor-pointer rounded-lg px-3 py-2 text-neutral-700 outline-none data-[highlighted]:bg-neutral-100">{t("calendar.subscribe")}</DropdownMenu.Item>
                     <DropdownMenu.Separator className="my-1 h-px bg-neutral-100" />
                     <DropdownMenu.Label className="px-3 pb-1 pt-2 text-xs font-medium text-neutral-500">{t("calendar.view")}</DropdownMenu.Label>
-                    {(["month", "week", "day"] as const).map((option) => <DropdownMenu.Item key={option} onSelect={() => chooseView(option)} className="flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-neutral-700 outline-none data-[highlighted]:bg-neutral-100"><span className="flex h-4 w-4 shrink-0 items-center justify-center">{view === option && <Check className="h-4 w-4 text-blue-600" />}</span>{t(`calendar.${option}`)}</DropdownMenu.Item>)}
+                    {(["month", "week", "day", "agenda"] as const).map((option) => <DropdownMenu.Item key={option} onSelect={() => chooseView(option)} className="flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-neutral-700 outline-none data-[highlighted]:bg-neutral-100"><span className="flex h-4 w-4 shrink-0 items-center justify-center">{view === option && <Check className="h-4 w-4 text-blue-600" />}</span>{t(`calendar.${option}`)}</DropdownMenu.Item>)}
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
@@ -777,7 +798,7 @@ export default function CalendarPage() {
         </div>,
         headerTarget,
       )}
-      <UpcomingSidebar events={events} onSelect={editEvent} />
+      {view !== "agenda" && <UpcomingSidebar events={events} onSelect={editEvent} />}
 
       <section aria-busy={loading} className="min-h-0 min-w-0 flex-1 rounded-t-3xl bg-white flex flex-col overflow-hidden">
         {cancelledGroups.length > 0 && <div className="space-y-1 border-b border-neutral-100 bg-white px-4 py-2 text-xs text-neutral-600">
@@ -802,10 +823,27 @@ export default function CalendarPage() {
             );
           })}
         </div>}
-        <div className="min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain">
+        <div className={clsx("min-h-0 min-w-0 flex-1", view === "agenda" ? "overflow-hidden" : "overflow-auto overscroll-contain")}>
           {view === "month" ? (
             <MonthGrid month={visibleDate} today={today} events={events} currentTime={currentTime}
               onSelectDay={(day) => openNewEvent(day)} onOpenDay={(day) => { setVisibleDate(day); setView("day"); }} onEdit={onEditEvent} />
+          ) : view === "agenda" ? (
+            <AgendaView
+              ref={agendaRef}
+              today={today}
+              currentTime={currentTime}
+              eventsVersion={eventsVersion}
+              eventFromUrl={eventFromUrl}
+              onEventOpened={() => router.replace("/calendar")}
+              onTopDayChange={setVisibleDate}
+              onEdit={(event, context) => {
+                overridesRef.current = context.overrides;
+                setOccurrenceResponses(context.occurrenceResponses);
+                editEvent(event);
+              }}
+              onDelete={(event) => deleteEvent(event.id, event)}
+              onAnswered={() => setEventsVersion((version) => version + 1)}
+            />
           ) : (
           <div className={clsx("w-full", view === "week" ? "min-w-190" : "min-w-90")}>
             <div className="sticky top-0 z-30 grid h-14 border-b border-neutral-200 bg-white" style={{ gridTemplateColumns: `64px repeat(${days.length}, minmax(0, 1fr))` }}>

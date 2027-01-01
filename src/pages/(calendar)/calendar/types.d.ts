@@ -36,7 +36,7 @@ export type CalendarEvent = {
   inviteStatuses?: Record<string, { state: "pending" | "sent" | "refused" | "unknown" | "expired"; revision?: number; updatedAt?: number }>;
 };
 
-export type CalendarView = "month" | "week" | "day";
+export type CalendarView = "month" | "week" | "day" | "agenda";
 
 export type CalendarEventTimes = { startsAt: Date; endsAt: Date };
 
