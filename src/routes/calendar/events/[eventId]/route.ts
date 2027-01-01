@@ -5,6 +5,7 @@ import { calendarEventOverrides, calendarEvents } from "@mailflare/plugin-sdk/ho
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { createCalendarInvitation } from "@mailflare/plugin-sdk/host/lib/calendar/utils";
 import { buildParticipantsJson, calendarEventColumns, calendarEventUid, calendarMultipleReady, calendarSchemaReady, calendarStoredSentUid, defaultCalendarUid, previousCalendarOutboxUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { effectiveCalendarId } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { calendarSequenceGuardStatements, insertCalendarEvent, runCalendarBatch, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { normalizeCalendarRecipients } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
 import { calendarEventIsOrigin } from "@mailflare/plugin-sdk/host/lib/calendar/origin";
@@ -125,7 +126,8 @@ async function patchHandler(request: Request, { params }: CalendarEventRoutePara
 		if (excluded.includes(occurrence.startsAt.getTime())) return NextResponse.json({ error: "Occurrence already moved" }, { status: 409 });
 		const movedId = newId("evt");
 		const isDavOverride = existing.davObjectId === existing.id;
-		const moved = { ...existing, id: movedId, eventSequence: 0, title: input.title.trim(), description: input.description?.trim() ?? "", location: input.location?.trim() ?? "", attendees: JSON.stringify(attendees), color: normalizeCalendarColor(input.color ?? existing.color), repeat: "none" as const, repeatDays: "[]", repeatAnchorDay: null, repeatUntil: null, repeatInterval: 1, repeatWeekday: null, repeatWeek: null, excludedOccurrences: "[]", rrule: null,
+		const inheritedCalendarId = multipleReady ? await effectiveCalendarId(db, user.id, existing.calendarId) : null;
+		const moved = { ...existing, ...(multipleReady ? { calendarId: inheritedCalendarId } : {}), id: movedId, eventSequence: 0, title: input.title.trim(), description: input.description?.trim() ?? "", location: input.location?.trim() ?? "", attendees: JSON.stringify(attendees), color: normalizeCalendarColor(input.color ?? existing.color), repeat: "none" as const, repeatDays: "[]", repeatAnchorDay: null, repeatUntil: null, repeatInterval: 1, repeatWeekday: null, repeatWeek: null, excludedOccurrences: "[]", rrule: null,
 			// A moved occurrence of a DAV series stays part of that resource as an override row; otherwise it is a plain one-off.
 			davObjectId: isDavOverride ? existing.id : null, recurrenceId: isDavOverride ? occurrence.startsAt : null, startsAt, endsAt, createdAt: now, updatedAt: now, uid: isDavOverride ? null : defaultCalendarUid(movedId) };
 		const newExcluded = [...excluded, occurrence.startsAt.getTime()];
@@ -190,6 +192,7 @@ async function patchHandler(request: Request, { params }: CalendarEventRoutePara
 		// The fork continues the series at and after the split; an older start would overlap the truncated original.
 		if (startsAt < splitAt) return NextResponse.json({ error: "The new series must start at or after the split point" }, { status: 400 });
 		const forkId = newId("evt");
+		const inheritedCalendarId = multipleReady ? await effectiveCalendarId(db, user.id, existing.calendarId) : null;
 		const storedOverrides = await db.select().from(calendarEventOverrides).where(eq(calendarEventOverrides.eventId, existing.id));
 		const forkShift = shiftTimeOfDay(existing.startsAt, startsAt, timeZone);
 		if (input.repeatUntil === undefined && existing.repeatUntil && event.repeat !== "none" && event.repeat !== "custom") event.repeatUntil = forkShift(existing.repeatUntil);
@@ -235,7 +238,7 @@ async function patchHandler(request: Request, { params }: CalendarEventRoutePara
 		const statements: unknown[] = [];
 		if (hasBatch(db)) statements.push(...calendarSequenceGuardStatements(db, user.id, existing.id, expectedSequence));
 		// The new series is a Mailflare event of its own, never part of the DAV resource it was split from.
-		await splitSeriesRows(db, user.id, existing, splitAt, { ...event, id: forkId, uid: defaultCalendarUid(forkId), eventSequence: 0, davObjectId: null, recurrenceId: null, excludedOccurrences: JSON.stringify(forkExcluded), createdAt: now, updatedAt: now }, existing.rrule ? { rrule: limitRrule(existing.rrule, splitAt, existing.startsAt, existing.timeZone, existing.allDay), eventSequence: nextSequence, updatedAt: now } : { repeatUntil: splitAt, eventSequence: nextSequence, updatedAt: now }, { batch: statements, now, expectedSequence });
+		await splitSeriesRows(db, user.id, existing, splitAt, { ...event, ...(multipleReady ? { calendarId: inheritedCalendarId } : {}), id: forkId, uid: defaultCalendarUid(forkId), eventSequence: 0, davObjectId: null, recurrenceId: null, excludedOccurrences: JSON.stringify(forkExcluded), createdAt: now, updatedAt: now }, existing.rrule ? { rrule: limitRrule(existing.rrule, splitAt, existing.startsAt, existing.timeZone, existing.allDay), eventSequence: nextSequence, updatedAt: now } : { repeatUntil: splitAt, eventSequence: nextSequence, updatedAt: now }, { batch: statements, now, expectedSequence });
 		// Overrides at or after the split belong to the fork, shifted with its time; earlier ones stay on the truncated original.
 		for (const override of storedOverrides) {
 			if (override.occurrenceMs >= splitAt.getTime()) statements.push(db.update(calendarEventOverrides).set({ eventId: forkId, occurrenceMs: forkShift(new Date(override.occurrenceMs)).getTime(), updatedAt: now }).where(and(eq(calendarEventOverrides.eventId, existing.id), eq(calendarEventOverrides.occurrenceMs, override.occurrenceMs))));

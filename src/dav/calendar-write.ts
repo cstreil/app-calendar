@@ -9,6 +9,7 @@ import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { rowsHash } from "./calendar-merge";
 import { parseCalendarObject, type EventFields } from "./calendar-parse";
 import { buildParticipantsJson, calendarEventsWriteTable, calendarMultipleReady, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { effectiveCalendarId } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { withCalendarSchemaColumns } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { calendarBytes, findCalendarByName, findUidConflict, withOverrides } from "./calendar-store";
 import type { CalendarResource, EventRow } from "./calendar-render";
@@ -136,9 +137,11 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 
 	const ready = await calendarSchemaReady(env);
 	const multipleReady = ready && await calendarMultipleReady(env);
+	const db = getDb(env);
 	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
 	const id = existing?.id ?? newId("evt");
 	const old = existing?.master;
+	const oldCalendarId = multipleReady ? await effectiveCalendarId(db, userId, old?.calendarId) : null;
 	const status = parsed.master.responseStatus ?? (old?.inviteMessageId ? old.responseStatus : null);
 	const organizer = parsed.master.organizer ?? old?.organizer ?? null;
 	const masterNew = {
@@ -161,7 +164,7 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 		inviteSender: parsed.master.inviteSender ?? old?.inviteSender ?? null,
 		recurrenceId: null,
 		davObjectId: id,
-		...(multipleReady ? { calendarId: old?.calendarId ?? null, useCalendarColor: old?.useCalendarColor ?? true } : {}),
+		...(multipleReady ? { calendarId: oldCalendarId, useCalendarColor: old?.useCalendarColor ?? true } : {}),
 		...masterNew,
 	}, ready, multipleReady);
 	const color = old?.color ?? normalizeCalendarColor(undefined);
@@ -186,14 +189,13 @@ export async function putCalendarResource(ctx: DavContext, name: string, request
 		eventStatus: fields.eventStatus ?? null,
 		participants: buildParticipantsJson({ organizer: fields.organizer ?? organizer, attendees: fields.attendees, attendeeResponses: fields.attendeeResponses }),
 		freeBusyStatus: fields.freeBusyStatus ?? null,
-		...(multipleReady ? { calendarId: old?.calendarId ?? null, useCalendarColor: old?.useCalendarColor ?? true } : {}),
+		...(multipleReady ? { calendarId: oldCalendarId, useCalendarColor: old?.useCalendarColor ?? true } : {}),
 	}, ready, multipleReady));
 	// The rows as they will be read back, for the hash the stored body is valid against.
 	const masterRow = { ...(old ?? { reminderMinutes: null, color }), ...masterColumns, id, userId } as EventRow;
 	if (!isConsistentRepeat(masterRow)) return precondition(403, "valid-calendar-object-resource", "C");
 	const hash = await rowsHash(masterRow, overrideRows.map((row) => ({ ...row, reminderMinutes: null }) as unknown as EventRow));
 
-	const db = getDb(env);
 	// Shared unique-uid re-check inside the write path: the unique index catches a race, and the loser answers no-uid-conflict.
 	const objectValues = { uid: parsed.uid, name, body, rowsHash: hash, size, updatedAt: now };
 	const statements: unknown[] = existing ? staleGuard(db, calendarEvents, cid, id, userId, { seq: seq ?? null, updatedAt: existing.master.updatedAt }) : [];

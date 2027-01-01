@@ -2,6 +2,7 @@ import { and, eq, gte, isNotNull, or } from "drizzle-orm";
 import type { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEventOverrides, calendarEvents } from "@mailflare/plugin-sdk/host/db/schema";
 import { calendarMultipleReady, calendarSchemaReady, defaultCalendarUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { effectiveCalendarId } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { insertCalendarEvent, updateCalendarEvent } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { isMissingColumnError, isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-errors";
 
@@ -39,9 +40,10 @@ export async function splitSeriesRows(db: Db, userId: string, existing: { id: st
 	const multipleReady = ready && await calendarMultipleReady(db);
 	const now = options.now ?? new Date();
 	const insertValues: Record<string, unknown> = { updatedAt: now, ...fresh, ...(fresh.id ? { uid: fresh.uid ?? defaultCalendarUid(fresh.id) } : {}) };
-	// A fork continues its master's calendar membership and colour choice.
+	// A fork continues its master's calendar membership and colour choice; a dangling inherited id counts as base.
 	if (multipleReady) {
-		if (insertValues.calendarId === undefined) insertValues.calendarId = existing.calendarId ?? null;
+		const inheritedCalendarId = await effectiveCalendarId(db, userId, existing.calendarId);
+		if (insertValues.calendarId === undefined || insertValues.calendarId === existing.calendarId) insertValues.calendarId = inheritedCalendarId;
 		if (insertValues.useCalendarColor === undefined) insertValues.useCalendarColor = existing.useCalendarColor ?? true;
 	}
 	if (options.batch) {
