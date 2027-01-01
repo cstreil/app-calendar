@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
-import { authorizeCalendarRequest } from "@mailflare/plugin-sdk/host/lib/calendar/api-auth";
+import { authorizeCalendarRequest, calendarKeyCanSendInvitations } from "@mailflare/plugin-sdk/host/lib/calendar/api-auth";
 import { readJsonObject } from "@mailflare/plugin-sdk/host/lib/http/request";
 import { appGate } from "@mailflare/plugin-sdk/host/lib/apps/gate";
 import { dismissFailedCancellations, listFailedCancellations, resendFailedCancellation } from "../../../../system/lib/calendar/outbox";
@@ -26,10 +26,12 @@ async function postHandler(request: Request) {
 		const dismissed = await dismissFailedCancellations(db, user.id, { id: input.id, eventId: input.eventId });
 		return NextResponse.json({ ok: true, dismissed });
 	}
-	const rows = input.id
-		? [{ id: input.id, status: "refused" }]
-		: (await listFailedCancellations(db, user.id)).filter((row) => !input.eventId || row.eventId === input.eventId);
-	if (!rows.length) return NextResponse.json({ error: "No failed cancellation was found" }, { status: 404 });
+	const listed = input.id ? null : (await listFailedCancellations(db, user.id)).filter((row) => !input.eventId || row.eventId === input.eventId);
+	if (listed && !listed.length) return NextResponse.json({ error: "No failed cancellation was found" }, { status: 404 });
+	if (listed && listed.some((row) => !calendarKeyCanSendInvitations(key, row.mailboxId))) {
+		return NextResponse.json({ error: "Sending invitations requires mail send permission for this mailbox" }, { status: 403 });
+	}
+	const rows = listed ?? [{ id: input.id!, status: "refused" }];
 	if (!input.id && rows.some((row) => row.status === "unknown") && input.confirmUnknown !== true) {
 		return NextResponse.json({ error: "Delivery could not be confirmed. Confirm sending the cancellation again.", code: "confirmUnknown" }, { status: 409 });
 	}
@@ -41,8 +43,9 @@ async function postHandler(request: Request) {
 		const result = await resendFailedCancellation(env, user.id, row.id, {
 			confirmUnknown: input.confirmUnknown === true,
 			allowedMailboxIds: key?.mailboxIds ?? null,
+			canSend: (mailboxId) => calendarKeyCanSendInvitations(key, mailboxId),
 		});
-		if (!result.ok) return NextResponse.json({ error: result.error, code: result.code }, { status: result.code === "confirmUnknown" ? 409 : 404 });
+		if (!result.ok) return NextResponse.json({ error: result.error, code: result.code }, { status: result.code === "confirmUnknown" ? 409 : result.code === "forbidden" ? 403 : 404 });
 		delivered.push(...result.delivered);
 		failed.push(...result.failed);
 		if (result.unconfirmed) unconfirmed.push(...result.unconfirmed);

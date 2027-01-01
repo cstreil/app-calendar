@@ -4,6 +4,7 @@ import { buildParticipantsJson } from "@mailflare/plugin-sdk/host/lib/calendar/u
 import { addZonedDays, parseIcsDate, parseIcsDuration, resolveIcsTimeZone, unescapeText } from "@mailflare/plugin-sdk/host/lib/calendar/invite";
 import { parseCalendarRepeatDays, parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
 import { legacyRepeatFor, parseRrule } from "@mailflare/plugin-sdk/host/lib/calendar/rrule";
+import { shiftRruleUntil, shiftSeriesTimes } from "./repeat-fields";
 import { dateFromZonedFields, isValidTimeZone, normalizeTimeZone, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { buildVtimezone } from "./vtimezone";
 import {
@@ -3963,6 +3964,26 @@ export function applyCalendarEventPatch(input: CalendarEventInput, patch: Jscale
 	});
 	if (issues.length) return { ok: false, error: { type: "invalidProperties", properties: issueProperties(issues), description: issues[0].description } };
 	const times = timesFromEvent(next, accountZone);
+	const timeChanged = changed.has("start") || changed.has("duration") || changed.has("timeZone") || changed.has("showWithoutTime");
+	// Moving a repeating series' time moves its end too, exactly as the web PATCH does: a legacy end bound shifts by the
+	// same wall-clock delta and a custom rule's UNTIL is rewritten with it; an explicit recurrenceRule patch wins.
+	if (timeChanged && !changed.has("recurrenceRule") && input.master.repeat !== "none" && next.recurrenceRule) {
+		const shifted = shiftSeriesTimes(input.master, times.startsAt, times.timeZoneRow);
+		if (shifted.moved) {
+			const ruleZone = times.timeZoneRow && !isUtcZoneName(times.timeZoneRow) ? times.timeZoneRow : "UTC";
+			const ruleText = jscalendarToRrule(next.recurrenceRule, { eventZone: ruleZone, allDay: times.allDay });
+			if (ruleText) {
+				const movedRuleText = shiftRruleUntil(ruleText, shifted.shift, ruleZone, times.allDay);
+				if (typeof movedRuleText === "string" && movedRuleText !== ruleText) {
+					const movedRule = rruleToJscalendar(movedRuleText, { eventZone: ruleZone, allDay: times.allDay });
+					if (movedRule) {
+						next.recurrenceRule = movedRule;
+						changed.add("recurrenceRule");
+					}
+				}
+			}
+		}
+	}
 	const sync = changed.has("recurrenceOverrides") || changed.has("timeZone") || changed.has("showWithoutTime") ? syncOverridesFromEvent(next, input, times) : null;
 	const full = fullRowFields(next, input, options, times);
 	const master: CalendarEventRow = { ...input.master };
@@ -3978,6 +3999,13 @@ export function applyCalendarEventPatch(input: CalendarEventInput, patch: Jscale
 				if (value !== undefined) (master as unknown as Record<string, unknown>)[key] = value;
 			}
 		} else master.extra = full.extra;
+	}
+	if (timeChanged && input.master.repeat !== "none") {
+		const repeatKeys = ROW_KEYS_BY_PROP.recurrenceRule ?? [];
+		for (const key of repeatKeys) {
+			const value = full[key];
+			if (value !== undefined) (master as unknown as Record<string, unknown>)[key] = value;
+		}
 	}
 	if (sync) master.excludedOccurrences = sync.excludedOccurrences;
 	let body: string;

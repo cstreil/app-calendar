@@ -124,6 +124,10 @@ function storedRuleStillMatches(row: EventRow, storedRule: string, zone: string)
 	const starts = expandRrule(parsed, row.startsAt, zone, row.startsAt, far, Math.min(parsed.count + 1, 500));
 	const last = starts[parsed.count - 1];
 	if (!last) return false;
+	// The row's exclusive end must lie after the last occurrence. An old row that lost its one-second pad ends exactly at
+	// the last occurrence, which cannot be told apart from a user shortening the series (deleting its last occurrence):
+	// prefer the row and let the COUNT rule go, so every reader agrees. New rows write the padded end.
+	if (row.repeatUntil.getTime() <= last.getTime()) return false;
 	const expected = last.getTime() + 1000;
 	if (Math.abs(row.repeatUntil.getTime() - expected) > 1000) return false;
 	return repeatMatchesRule(storedRule, { ...candidate, repeatUntil: new Date(expected) }, row.startsAt, zone);

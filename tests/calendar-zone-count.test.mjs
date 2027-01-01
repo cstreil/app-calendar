@@ -204,10 +204,14 @@ test("mergeCalendarBody keeps COUNT and never loses the last occurrence", () => 
 		assert.deepEqual(iso(starts), ["2026-11-02T10:00:00.000Z", "2026-11-09T10:00:00.000Z", "2026-11-16T10:00:00.000Z"]);
 	};
 	checkWanted(merged);
-	// An older row whose exclusive bound lost its one-second pad must still keep the stored COUNT rule and last occurrence.
+	// An older row whose exclusive bound lost its one-second pad ends exactly at the last occurrence, which cannot be
+	// told apart from a user deleting that occurrence: the row wins, COUNT=3 is dropped and only two occurrences remain.
 	const offByOne = mergeCalendarBody(body, { ...resource, master: { ...master, repeatUntil: new Date("2026-11-16T10:00:00Z") } }, "Europe/Berlin");
-	assert.ok(offByOne.includes("RRULE:FREQ=WEEKLY;COUNT=3"), offByOne);
-	checkWanted(offByOne);
+	assert.ok(!offByOne.includes("COUNT=3"), offByOne);
+	assert.match(offByOne, /RRULE:FREQ=WEEKLY;UNTIL=20261116T095959Z/);
+	const reparsedOffByOne = parseCalendarObject(offByOne, "Europe/Berlin", []);
+	assert.equal(reparsedOffByOne.error, undefined);
+	assert.deepEqual(iso(expandEventStarts(reparsedOffByOne.master, new Date("2026-10-01T00:00:00Z"), new Date("2026-12-01T00:00:00Z"))), ["2026-11-02T10:00:00.000Z", "2026-11-09T10:00:00.000Z"]);
 	const changedRule = mergeCalendarBody(body, { ...resource, master: { ...master, repeat: "daily", repeatUntil: new Date("2026-11-05T10:00:01Z") } }, "Europe/Berlin");
 	assert.match(changedRule, /RRULE:FREQ=DAILY;UNTIL=20261105T100000Z/);
 });

@@ -517,9 +517,9 @@ async function hasNewerOutboxRow(db: AppDatabase, row: OutboxRow, v2: boolean): 
 	}
 }
 
-/** True for a non-CANCEL pending row whose event was deleted: such a notice must never be sent after rollback/upgrade. */
+/** True for a pending REQUEST whose event was deleted: it must never be sent after rollback/upgrade. REPLY and CANCEL still go out. */
 async function eventDeletedForRow(db: AppDatabase, row: Pick<OutboxRow, "method" | "eventId" | "userId">): Promise<boolean> {
-	if (row.method === "CANCEL") return false;
+	if (row.method !== "REQUEST") return false;
 	try {
 		const [event] = await db.select({ id: calendarEvents.id }).from(calendarEvents)
 			.where(and(eq(calendarEvents.id, row.eventId), eq(calendarEvents.userId, row.userId))).limit(1);
@@ -651,12 +651,13 @@ export type FailedCancellation = {
 	sequence: number;
 	revision: number;
 	status: string;
+	mailboxId: string | null;
 	title: string;
 	createdAt: number;
 	updatedAt: number;
 };
 
-export type FailedCancellationDelivery = { ok: true; delivered: string[]; failed: { recipient: string; error: string }[]; unconfirmed?: { recipient: string; reason: string }[] } | { ok: false; code: "notFound" | "notFailed" | "confirmUnknown" | "contentMissing"; error: string };
+export type FailedCancellationDelivery = { ok: true; delivered: string[]; failed: { recipient: string; error: string }[]; unconfirmed?: { recipient: string; reason: string }[] } | { ok: false; code: "notFound" | "notFailed" | "confirmUnknown" | "contentMissing" | "forbidden"; error: string };
 
 type CancellationRow = OutboxRow & { status?: string; lastError?: string | null; revision?: number | null };
 
@@ -710,6 +711,7 @@ export async function listFailedCancellations(db: AppDatabase, userId: string): 
 			sequence: row.sequence,
 			revision: row.revision ?? 0,
 			status: row.status ?? "refused",
+			mailboxId: row.mailboxId ?? null,
 			title,
 			createdAt: asDate(row.createdAt)?.getTime() ?? 0,
 			updatedAt: asDate(row.updatedAt)?.getTime() ?? 0,
@@ -723,13 +725,16 @@ async function retryOutboxId(rowId: string, revision: number): Promise<string> {
 }
 
 /** Sends a stored failed CANCEL row again with a fresh revision; unknown requires explicit confirmation. */
-export async function resendFailedCancellation(env: CloudflareEnv, userId: string, rowId: string, options: { confirmUnknown?: boolean; allowedMailboxIds?: string[] | null } = {}): Promise<FailedCancellationDelivery> {
+export async function resendFailedCancellation(env: CloudflareEnv, userId: string, rowId: string, options: { confirmUnknown?: boolean; allowedMailboxIds?: string[] | null; canSend?: (mailboxId: string | null) => boolean } = {}): Promise<FailedCancellationDelivery> {
 	const db = getDb(env);
 	if (!(await outboxTableReady(db))) return { ok: false, code: "notFound", error: "No failed cancellation was found" };
 	const v2 = await outboxColumnsReady(db);
 	const [row] = await db.select(outboxColumns(v2) as never).from(calendarItipOutbox)
 		.where(and(eq(calendarItipOutbox.id, rowId), eq(calendarItipOutbox.userId, userId), eq(calendarItipOutbox.method, "CANCEL"))).limit(1) as unknown as CancellationRow[];
 	if (!row) return { ok: false, code: "notFound", error: "No failed cancellation was found" };
+	if (options.canSend && !options.canSend(row.mailboxId ?? null)) {
+		return { ok: false, code: "forbidden", error: "Sending invitations requires mail send permission for this mailbox" };
+	}
 	if (!failedStatus(row.status)) return { ok: false, code: "notFailed", error: "This cancellation was already handled" };
 	if (row.status === "unknown" && options.confirmUnknown !== true) {
 		return { ok: false, code: "confirmUnknown", error: "Delivery could not be confirmed. Confirm sending the cancellation again." };
