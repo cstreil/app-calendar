@@ -10,7 +10,6 @@ import {
 	createCalendarStatements,
 	createCalendarsBatchStatements,
 	deleteCalendarWithEventsStatements,
-	normalizeCalendarColorInput,
 	listCalendars,
 	setDefaultCalendarStatementsForTarget,
 	updateCalendarStatements,
@@ -18,6 +17,7 @@ import {
 	type CalendarError,
 	type CreateCalendarInput,
 } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
+import { normalizeCalendarColorInput } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { BASE_CALENDAR_SLUG, calendarCollectionId, calendarSlugFromCollectionId } from "@mailflare/plugin-sdk/host/lib/dav/changes";
 import { isValidTimeZone, normalizeTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { recordEventsDeleted } from "../system/lib/calendar/activity";

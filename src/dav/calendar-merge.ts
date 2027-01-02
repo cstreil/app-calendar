@@ -11,7 +11,7 @@ import {
 } from "../system/lib/calendar/jscalendar-ical";
 import type { RawIcsComponent, RawIcsDocument, RawIcsProperty } from "../system/lib/calendar/jscalendar-types";
 import { occurrenceOwnAnswers, receivedInvitationAnswer, type OccurrenceResponseLike, type OwnAnswerStatus } from "../system/lib/calendar/own-answer";
-import { davColorNameFor } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
+import { davColorNameFor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import type { CalendarResource, EventRow } from "./calendar-render";
 
 const legacyChosenColor = (color: string | null | undefined) => {

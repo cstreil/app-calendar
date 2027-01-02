@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { calendarEvents, calendarEventOverrides, calendarOccurrenceResponses, davCalendarObjects, davChanges, davCollections, meetingLinks } from "@mailflare/plugin-sdk/host/db/schema";
-import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
+import { calendarVisibleColor, davColorNameFor, normalizeCalendarColor, parseDavColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { isConsistentRepeat } from "../system/lib/calendar/repeat-fields";
 import { OFF_CALENDAR_RESPONSES } from "@mailflare/plugin-sdk/host/lib/calendar/response-status";
 import { isMissingColumnError, isMissingTableError, isUniqueConstraintError } from "@mailflare/plugin-sdk/host/lib/database-errors";
@@ -9,7 +9,7 @@ import { newId } from "@mailflare/plugin-sdk/host/lib/ids";
 import { applyEventColorToBody, rowsHash } from "./calendar-merge";
 import { parseCalendarObject, type EventFields } from "./calendar-parse";
 import { buildParticipantsJson, calendarEventsWriteTable, calendarMultipleReady, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
-import { calendarMembershipCondition, calendarMoveTombstoneStatement, calendarVisibleColor, davColorNameFor, deleteCalendarWithEventsStatements, effectiveCalendarId, MAX_CALENDAR_DESTROY_EVENTS, moveCalendarEventStatements, parseDavColor } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
+import { calendarMembershipCondition, calendarMoveTombstoneStatement, deleteCalendarWithEventsStatements, effectiveCalendarId, MAX_CALENDAR_DESTROY_EVENTS, moveCalendarEventStatements } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { withCalendarSchemaColumns } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { calendarBytes, davCalendar, findCalendarByName, findUidConflict, withOverrides } from "./calendar-store";
 import type { CalendarResource, EventRow } from "./calendar-render";

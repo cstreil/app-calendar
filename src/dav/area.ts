@@ -4,7 +4,7 @@ import { listOwnAddresses } from "@mailflare/plugin-sdk/host/lib/calendar/invite
 import { validTimeZone } from "../system/lib/calendar/feed";
 import { calendarCollectionId, etagSeqs } from "@mailflare/plugin-sdk/host/lib/dav/changes";
 import { collectionPathFor, etagOf, memberResponse, type DavContext, type Member } from "@mailflare/plugin-sdk/host/lib/dav/collections";
-import { calendarVisibleColor } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
+import { calendarVisibleColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { el, NS, streamMultistatus } from "@mailflare/plugin-sdk/host/lib/dav/common";
 import { children, invalidFilter, MAX_REPORT_RESULTS, respond, tooMany, unsupportedFilter } from "@mailflare/plugin-sdk/host/lib/dav/reports";
 import type { DavAreaAdapter } from "@mailflare/plugin-sdk/host/lib/dav/area";

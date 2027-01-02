@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { calendarVisibleColor } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
+import { calendarVisibleColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { EVENT_COLOR_CLASSES, PAST_EVENT_COLOR_CLASSES } from "./utils";
 import type { CalendarListItem } from "./types";
 
