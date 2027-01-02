@@ -7,11 +7,53 @@ import { zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { expandRrule, parseRrule, repeatMatchesRule } from "@mailflare/plugin-sdk/host/lib/calendar/rrule";
 import {
 	editRawProp, firstRawProp, isRawComponent, isRawProp, makeRawComponent, makeRawProp, parseRawCalendar, rawChildren, rawPropFromText, rawProps,
-	serializeRawCalendar,
+	removeRawProps, replaceRawProps, serializeRawCalendar,
 } from "../system/lib/calendar/jscalendar-ical";
 import type { RawIcsComponent, RawIcsDocument, RawIcsProperty } from "../system/lib/calendar/jscalendar-types";
 import { occurrenceOwnAnswers, receivedInvitationAnswer, type OccurrenceResponseLike, type OwnAnswerStatus } from "../system/lib/calendar/own-answer";
+import { davColorNameFor } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import type { CalendarResource, EventRow } from "./calendar-render";
+
+const legacyChosenColor = (color: string | null | undefined) => {
+	const raw = (color ?? "").trim().toLowerCase();
+	return !!raw && raw !== "blue" && raw !== "#2563eb";
+};
+
+/** The CSS3 colour name an event renders with: its own chosen colour, or null while it uses its calendar's colour. */
+export const eventColor = (row: EventRow): string | null => {
+	if (typeof row.color !== "string") return null;
+	// Before the multiple-calendar migration the flag is missing; the same backfill rule tells a chosen colour apart.
+	if (row.useCalendarColor === false || (row.useCalendarColor === undefined && legacyChosenColor(row.color))) return davColorNameFor(row.color);
+	return null;
+};
+
+/** Sets or removes the COLOR property of a stored body's master VEVENT, keeping every other line byte for byte. */
+export function applyEventColorToBody(body: string, color: string | null): string {
+	const doc = parseRawCalendar(body);
+	if (!doc) return body;
+	const events = rawChildren(doc.root, "VEVENT");
+	if (!events.length) return body;
+	const master = events.find((event) => !firstRawProp(event, "RECURRENCE-ID")) ?? events[0];
+	if (!color) {
+		let changed = false;
+		for (const event of events) {
+			if (!firstRawProp(event, "COLOR")) continue;
+			removeRawProps(event, ["COLOR"]);
+			changed = true;
+		}
+		return changed ? serializeRawCalendar(doc) : body;
+	}
+	const wanted = color.trim().toLowerCase();
+	if (firstRawProp(master, "COLOR")?.value.trim().toLowerCase() === wanted) return body;
+	replaceRawProps(master, ["COLOR"], [makeRawProp("COLOR", {}, color, doc.eol)]);
+	for (const event of events) {
+		if (event === master) continue;
+		const existing = firstRawProp(event, "COLOR");
+		if (!existing || existing.value.trim().toLowerCase() === wanted) continue;
+		replaceRawProps(event, ["COLOR"], [makeRawProp("COLOR", {}, color, doc.eol)]);
+	}
+	return serializeRawCalendar(doc);
+}
 
 /** A row as the VEVENT builder reads it; `excluded` instants are left out of the exclusions (an override row stands in for them). */
 export const feedRow = (row: EventRow, excluded?: Set<number>): FeedEvent => ({
@@ -24,16 +66,25 @@ const seconds = (date: Date | null) => (date ? Math.floor(date.getTime() / 1000)
 
 /** The row fields a DAV body is generated from, in one canonical form (timestamps in whole seconds, as the database keeps them). */
 const project = (row: EventRow) => [row.title, row.description, row.location, row.attendees, row.attendeeResponses ?? "", row.repeat, row.rrule ?? "", row.repeatDays, row.repeatAnchorDay, seconds(row.repeatUntil), row.excludedOccurrences, row.timeZone ?? "", seconds(row.startsAt), seconds(row.endsAt), row.allDay, row.reminderMinutes ?? null, row.responseStatus ?? "", seconds(row.recurrenceId)];
+const colorProject = (row: EventRow) => [row.color ?? "", row.useCalendarColor === undefined ? "" : row.useCalendarColor ? 1 : 0];
+
+async function digestRows(master: EventRow, ordered: EventRow[], colorAware: boolean): Promise<string> {
+	const payload = colorAware
+		? [project(master), colorProject(master), ...ordered.map((row) => [project(row), colorProject(row)])]
+		: [project(master), ...ordered.map(project)];
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(payload)));
+	return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 /**
- * SHA-256 of the projected fields of a resource's rows. Stored beside the body a client PUT: while the rows still hash to
- * the same value the body is exactly what the client sent, so it is served byte for byte; once a Mailflare-side edit
- * changes a field, the next read merges that edit into the body (mergeCalendarBody).
+ * SHA-256 of the projected fields of a resource's rows, including the event colour state. Stored beside the body a
+ * client PUT: while the rows still hash to the same value the body is exactly what the client sent, so it is served
+ * byte for byte; once a Mailflare-side edit changes a watched field, the next read merges that edit into the body.
  */
 export async function rowsHash(master: EventRow, overrides: EventRow[]): Promise<string> {
 	const ordered = [...overrides].sort((a, b) => (seconds(a.recurrenceId) ?? 0) - (seconds(b.recurrenceId) ?? 0));
-	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([project(master), ...ordered.map(project)])));
-	return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+	// Before the multiple-calendar columns exist the row has no colour flag: keep the legacy hash shape so those bodies stay byte-identical after the upgrade.
+	return digestRows(master, ordered, master.useCalendarColor !== undefined);
 }
 
 export type CalendarBodyDecision = { body: string | null; source: "stored" | "merged" | "rows" };
@@ -54,18 +105,24 @@ export async function decideCalendarBody(input: {
 	occurrenceResponses?: readonly OccurrenceResponseLike[] | null;
 }): Promise<CalendarBodyDecision> {
 	if (input.storedBody === null) return { body: null, source: "rows" };
-	if (input.storedRowsHash !== null && input.storedRowsHash === await rowsHash(input.master, input.overrides)) {
-		if (!input.ownAddresses?.length) return { body: input.storedBody, source: "stored" };
-		const answer = receivedInvitationAnswer(input.master, input.ownAddresses);
-		const occurrenceAnswers = occurrenceOwnAnswers({
-			master: input.master,
-			overrides: input.overrides,
-			occurrenceResponses: input.occurrenceResponses,
-			ownAddresses: input.ownAddresses,
-		});
-		if (!answer && !occurrenceAnswers.size) return { body: input.storedBody, source: "stored" };
-		const patched = applyOwnAnswerToStoredBody(input.storedBody, input.ownAddresses, answer, occurrenceAnswers, input.userZone);
-		return { body: patched, source: patched === input.storedBody ? "stored" : "merged" };
+	if (input.storedRowsHash !== null) {
+		const ordered = [...input.overrides].sort((a, b) => (seconds(a.recurrenceId) ?? 0) - (seconds(b.recurrenceId) ?? 0));
+		const current = await digestRows(input.master, ordered, true);
+		// A body stored before the colour-aware hash was introduced stays byte-identical until the event is next written.
+		const legacy = current === input.storedRowsHash ? null : await digestRows(input.master, ordered, false);
+		if (current === input.storedRowsHash || legacy === input.storedRowsHash) {
+			if (!input.ownAddresses?.length) return { body: input.storedBody, source: "stored" };
+			const answer = receivedInvitationAnswer(input.master, input.ownAddresses);
+			const occurrenceAnswers = occurrenceOwnAnswers({
+				master: input.master,
+				overrides: input.overrides,
+				occurrenceResponses: input.occurrenceResponses,
+				ownAddresses: input.ownAddresses,
+			});
+			if (!answer && !occurrenceAnswers.size) return { body: input.storedBody, source: "stored" };
+			const patched = applyOwnAnswerToStoredBody(input.storedBody, input.ownAddresses, answer, occurrenceAnswers, input.userZone);
+			return { body: patched, source: patched === input.storedBody ? "stored" : "merged" };
+		}
 	}
 	const merged = mergeCalendarBody(input.storedBody, {
 		id: input.resource?.id ?? input.master.id,
@@ -78,7 +135,7 @@ export async function decideCalendarBody(input: {
 }
 
 /** The properties the rows own. Everything else a client sent is kept as it was. */
-const MAPPED = new Set(["UID", "DTSTAMP", "LAST-MODIFIED", "SEQUENCE", "SUMMARY", "DESCRIPTION", "LOCATION", "DTSTART", "DTEND", "DURATION", "RRULE", "EXDATE", "STATUS", "ATTENDEE"]);
+const MAPPED = new Set(["UID", "DTSTAMP", "LAST-MODIFIED", "SEQUENCE", "SUMMARY", "DESCRIPTION", "LOCATION", "DTSTART", "DTEND", "DURATION", "RRULE", "EXDATE", "STATUS", "ATTENDEE", "COLOR"]);
 
 const mailto = (value: string) => value.trim().replace(/^mailto:/i, "").toLowerCase();
 const quote = (value: string) => (/[;:,]/.test(value) ? `"${value}"` : value);
@@ -183,7 +240,10 @@ function applyOwnAnswerToStoredBody(
 type DesiredProps = { name: string; props: RawIcsProperty[] };
 
 function generatedLines(row: EventRow, resource: CalendarResource, recurrenceId: Date | undefined, userZone: string | null | undefined, extra: { sequence: number; alarm: boolean; overridden?: Set<number> }): string[] {
-	return buildVevent(feedRow(row, extra.overridden), { stamp: formatIcsUtc(row.updatedAt), recurrenceId, uid: resource.uid, fallbackZone: userZone });
+	const lines = buildVevent(feedRow(row, extra.overridden), { stamp: formatIcsUtc(row.updatedAt), recurrenceId, uid: resource.uid, fallbackZone: userZone });
+	const color = eventColor(row);
+	if (color) lines.splice(lines.length - 1, 0, `COLOR:${escapeIcsText(color)}`);
+	return lines;
 }
 
 /** Whether a client RRULE still describes exactly the row's repeat columns (so the client's COUNT or wording can be kept). */
@@ -360,6 +420,10 @@ function mergeEventComponent(stored: RawIcsComponent | undefined, row: EventRow,
 		if (name === "EXDATE" && info.preserveExdate) {
 			items.push(item);
 			inserted.add("EXDATE");
+			continue;
+		}
+		if (name === "COLOR" && row.useCalendarColor === undefined) {
+			items.push(item);
 			continue;
 		}
 		if (MAPPED.has(name)) {

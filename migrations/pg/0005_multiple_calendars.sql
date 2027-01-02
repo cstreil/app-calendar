@@ -55,3 +55,53 @@ FOR EACH ROW WHEN ((OLD.collection_id, OLD.user_id, OLD.is_visible, OLD.in_avail
 --> statement-breakpoint
 CREATE TRIGGER dav_changes_calendar_options_ad AFTER DELETE ON calendar_options
 FOR EACH ROW EXECUTE FUNCTION mailflare_calendar_options_changed();
+--> statement-breakpoint
+-- A changed event colour or colour flag makes a stored body stale; PUT writes its new hash afterwards.
+CREATE OR REPLACE FUNCTION mailflare_calendar_event_color_changed() RETURNS trigger AS $$
+BEGIN
+	UPDATE dav_calendar_objects
+	SET rows_hash = ''
+	WHERE user_id = NEW.user_id AND id = COALESCE(NEW.dav_object_id, NEW.id);
+	RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+--> statement-breakpoint
+DROP TRIGGER IF EXISTS dav_calendar_event_color_hash_au ON calendar_events;
+--> statement-breakpoint
+CREATE TRIGGER dav_calendar_event_color_hash_au AFTER UPDATE ON calendar_events
+FOR EACH ROW WHEN (OLD.color IS DISTINCT FROM NEW.color OR OLD.use_calendar_color IS DISTINCT FROM NEW.use_calendar_color) EXECUTE FUNCTION mailflare_calendar_event_color_changed();
+--> statement-breakpoint
+-- Changing a calendar's own colour stales stored bodies that still carry a COLOR, and logs those events updated.
+-- Bodies without a COLOR stay untouched, and events with their own colour keep theirs.
+CREATE OR REPLACE FUNCTION mailflare_calendar_collection_color_changed() RETURNS trigger AS $$
+BEGIN
+	WITH affected AS (
+		SELECT obj.id, obj.user_id
+		FROM dav_calendar_objects obj
+		JOIN calendar_events ev ON ev.id = obj.id AND ev.user_id = obj.user_id
+		WHERE obj.user_id = NEW.user_id
+			AND ev.use_calendar_color = true
+			AND UPPER(COALESCE(obj.body, '')) LIKE '%COLOR:%'
+			AND (ev.calendar_id = NEW.id OR (NEW.id = 'cal:' || NEW.user_id AND ev.calendar_id IS NULL))
+	), cleared AS (
+		UPDATE dav_calendar_objects obj
+		SET rows_hash = ''
+		FROM affected a
+		WHERE obj.id = a.id AND obj.user_id = a.user_id
+		RETURNING obj.id, obj.user_id
+	)
+	INSERT INTO dav_changes (collection_id, object_key, change_type)
+	SELECT 'cal:' || user_id, id, 'updated' FROM cleared;
+	RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+--> statement-breakpoint
+DROP TRIGGER IF EXISTS dav_calendar_collection_color_hash_ai ON dav_collections;
+--> statement-breakpoint
+DROP TRIGGER IF EXISTS dav_calendar_collection_color_hash_au ON dav_collections;
+--> statement-breakpoint
+CREATE TRIGGER dav_calendar_collection_color_hash_ai AFTER INSERT ON dav_collections
+FOR EACH ROW WHEN (NEW.kind = 'calendar' AND NEW.color IS NOT NULL) EXECUTE FUNCTION mailflare_calendar_collection_color_changed();
+--> statement-breakpoint
+CREATE TRIGGER dav_calendar_collection_color_hash_au AFTER UPDATE ON dav_collections
+FOR EACH ROW WHEN (OLD.kind = 'calendar' AND NEW.kind = 'calendar' AND OLD.color IS DISTINCT FROM NEW.color) EXECUTE FUNCTION mailflare_calendar_collection_color_changed();

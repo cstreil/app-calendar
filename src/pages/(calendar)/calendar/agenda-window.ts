@@ -248,6 +248,30 @@ export type PendingOpenDecision<T extends { event: { id: string } }> =
   | { kind: "wait" }
   | { kind: "clear" };
 
+export type AgendaLinkSource<T> =
+  | { kind: "idle" }
+  | { kind: "wait-calendars" }
+  | { kind: "local"; event: T }
+  | { kind: "lookup" };
+
+/**
+ * Which step an agenda `?event=` link is at. The calendar list must be loaded first: an event in a hidden calendar
+ * is not visible yet (and when the list is missing, every calendar looks visible), so opening it before the list
+ * arrives selects a row that vanishes at the next render and leaves a different event behind.
+ */
+export function resolveAgendaLink<T>(input: {
+  eventFromUrl: string | null | undefined;
+  calendars: readonly unknown[] | null | undefined;
+  events: readonly T[];
+  revealedEvent: T | null;
+  match: (events: T[], eventId: string) => T | null;
+}): AgendaLinkSource<T> {
+  if (!input.eventFromUrl) return { kind: "idle" };
+  if (input.calendars == null) return { kind: "wait-calendars" };
+  const event = input.match([...input.events, ...(input.revealedEvent ? [input.revealedEvent] : [])], input.eventFromUrl);
+  return event ? { kind: "local", event } : { kind: "lookup" };
+}
+
 /**
  * Decides what a pending linked-event open does. Failed and replaced jumps clear the pending id
  * so the normal selection reconcile continues; a missing or invalid target also clears it. When

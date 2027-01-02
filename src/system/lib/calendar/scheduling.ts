@@ -35,6 +35,7 @@ type NormalizedOverride = {
 	description: string | null;
 	location: string | null;
 	participants: Map<string, NormalizedParticipant> | null;
+	mailboxId: string | null;
 };
 
 type NormalizedEvent = {
@@ -250,6 +251,7 @@ function normalizeOverrides(state: SchedulingEventState): Map<number, Normalized
 				description: asNullableString(item.description),
 				location: asNullableString(item.location),
 				participants,
+				mailboxId: asNullableString(item.mailboxId),
 			});
 		}
 	}
@@ -270,6 +272,7 @@ function normalizeOverrides(state: SchedulingEventState): Map<number, Normalized
 				description: asNullableString(value.description),
 				location: asNullableString(value.location),
 				participants,
+				mailboxId: asNullableString(value.mailboxId),
 			});
 		}
 	}
@@ -558,9 +561,18 @@ function ownStatus(norm: NormalizedEvent, own: Set<string>, organizerLower: stri
 	return { participant, status };
 }
 
-function overrideOwnStatus(override: NormalizedOverride | undefined, own: Set<string>, organizerLower: string): string {
-	if (!override?.participants) return "needs-action";
-	const candidate = [...override.participants.values()].find((participant) => participant.address && own.has(participant.address.toLowerCase()) && participant.address.toLowerCase() !== organizerLower);
+function overrideParticipants(override: NormalizedOverride | undefined, master: Map<string, NormalizedParticipant>): Map<string, NormalizedParticipant> | null {
+	if (!override) return null;
+	if (!override.participants) return master;
+	const merged = new Map(master);
+	for (const [key, participant] of override.participants) merged.set(key, participant);
+	return merged;
+}
+
+function overrideOwnStatus(override: NormalizedOverride | undefined, master: Map<string, NormalizedParticipant>, own: Set<string>, organizerLower: string): string {
+	const participants = overrideParticipants(override, master);
+	if (!participants) return "needs-action";
+	const candidate = [...participants.values()].find((participant) => participant.address && own.has(participant.address.toLowerCase()) && participant.address.toLowerCase() !== organizerLower);
 	return candidate?.status ?? "needs-action";
 }
 
@@ -791,8 +803,8 @@ export async function planScheduling(input: SchedulingInput): Promise<Scheduling
 				}
 				for (const [key, afterOverride] of after.overrides) {
 					const beforeOverride = before.overrides.get(key);
-					const statusAfter = overrideOwnStatus(afterOverride, own, organizerLower);
-					const statusBefore = overrideOwnStatus(beforeOverride, own, organizerLower);
+					const statusAfter = overrideOwnStatus(afterOverride, after.participants, own, organizerLower);
+					const statusBefore = overrideOwnStatus(beforeOverride, before.participants, own, organizerLower);
 					if ((statusAfter === "accepted" || statusAfter === "tentative" || statusAfter === "declined") && statusAfter !== statusBefore) {
 						replies.push({ recurrenceId: new Date(key), response: statusAfter, override: afterOverride });
 					}
@@ -801,13 +813,17 @@ export async function planScheduling(input: SchedulingInput): Promise<Scheduling
 			if (!replies.length) continue;
 			const organizer = singleCalendarAddress(organizerAddress);
 			if (!organizer) return refuse(changeIndex, eventId, "No valid organizer address for the reply");
-			const attendeeParticipant = stateAfter.participants.get(afterOwn.participant?.key ?? "") ?? stateBefore.participants.get(beforeOwn.participant?.key ?? "") ?? null;
-			const attendeeAddress = attendeeParticipant?.address && singleCalendarAddress(attendeeParticipant.address);
-			if (!attendeeAddress) return refuse(changeIndex, eventId, "No invited attendee address for the reply");
-			const mailboxId = await resolveMailboxId(db, input.userId, attendeeAddress, stateAfter.mailboxId ?? stateBefore.mailboxId ?? input.mailboxId ?? null);
-			if (!mailboxAllowed(mailboxId)) return refuse(changeIndex, eventId, "Sending invitations requires permission for this mailbox", "forbidden");
+			const masterAttendee = stateAfter.participants.get(afterOwn.participant?.key ?? "") ?? stateBefore.participants.get(beforeOwn.participant?.key ?? "") ?? null;
+			const masterAttendeeAddress = masterAttendee?.address && singleCalendarAddress(masterAttendee.address);
 			for (const reply of replies) {
-				const startsAt = reply.recurrenceId ?? stateAfter.startsAt;
+				const ownOverride = reply.override?.participants
+					? [...reply.override.participants.values()].find((participant) => participant.address && own.has(participant.address.toLowerCase()) && participant.address.toLowerCase() !== organizerLower)
+					: null;
+				const attendeeAddress = (ownOverride?.address && singleCalendarAddress(ownOverride.address)) ?? masterAttendeeAddress;
+				if (!attendeeAddress) return refuse(changeIndex, eventId, "No invited attendee address for the reply");
+				const mailboxId = await resolveMailboxId(db, input.userId, attendeeAddress, reply.override?.mailboxId ?? stateAfter.mailboxId ?? stateBefore.mailboxId ?? input.mailboxId ?? null);
+				if (!mailboxAllowed(mailboxId)) return refuse(changeIndex, eventId, "Sending invitations requires permission for this mailbox", "forbidden");
+				const startsAt = reply.override?.startsAt ?? reply.recurrenceId ?? stateAfter.startsAt;
 				const iCloud = isICloudOrganizer(organizer);
 				const replyToken = iCloud ? organizer.slice(0, organizer.lastIndexOf("@")) : null;
 				// Mask the relay address BEFORE folding: a folded 75-octet line would hide most of the token
@@ -815,7 +831,7 @@ export async function planScheduling(input: SchedulingInput): Promise<Scheduling
 				const replyOrganizer = iCloud ? "[masked]@imip.me.com" : organizer;
 				const mail = buildItipReplyMail({
 					uid: effectiveUid,
-					title: stateAfter.title,
+					title: reply.override?.title ?? stateAfter.title,
 					startsAt,
 					allDay: stateAfter.allDay,
 					timeZone: stateAfter.timeZone,

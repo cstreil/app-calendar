@@ -273,13 +273,17 @@ test("recurrenceOverrides patches add, change and remove exclusions, moved occur
 	assert.equal(answered.state.occurrenceResponses.length, 1);
 	assert.deepEqual([answered.state.occurrenceResponses[0].guest, answered.state.occurrenceResponses[0].status], ["alice@example.test", "declined"]);
 
-	// Forbidden override pointers are refused as invalidProperties.
-	for (const pointer of ["uid", "privacy", "organizerCalendarAddress", "participants/p1/calendarAddress", "recurrenceRule", "method"]) {
+	// Forbidden override pointers are refused as invalidProperties; a direct participants/*/calendarAddress pointer is ignored.
+	for (const pointer of ["uid", "privacy", "organizerCalendarAddress", "recurrenceRule", "method"]) {
 		const refused = applyCalendarEventPatch(input, { [`recurrenceOverrides/2026-11-09T09:00:00/${pointer}`]: "x" }, options);
 		assert.equal(refused.ok, false, pointer);
 		assert.equal(refused.error.type, "invalidProperties", pointer);
 		assert.ok(refused.error.properties.includes("recurrenceOverrides"), pointer);
 	}
+	const answeredInput = inputOfState(answered.state);
+	const ignoredAddress = applyCalendarEventPatch(answeredInput, { "recurrenceOverrides/2026-11-09T09:00:00/participants/p1/calendarAddress": "x" }, options);
+	assert.equal(ignoredAddress.ok, true, JSON.stringify(ignoredAddress));
+	assert.equal((calendarEventToJscalendar(ignoredAddress.state).recurrenceOverrides["2026-11-09T09:00:00"].participants.p1.calendarAddress), "mailto:alice@example.test");
 });
 
 test("alerts stay untouched when other fields are patched, virtualLocations are read-only, unknown properties survive", () => {

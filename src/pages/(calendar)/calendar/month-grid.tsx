@@ -3,10 +3,10 @@
 import { useMemo } from "react";
 import clsx from "clsx";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
-import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { formatUserDate } from "@mailflare/plugin-sdk/host/lib/time/utils";
-import { addDays, dateKey, EVENT_COLOR_CLASSES, formatEventRange, isPendingInvite, monthGridDates, PAST_EVENT_COLOR_CLASSES, PENDING_EVENT_CLASSES } from "./utils";
-import type { CalendarEvent } from "./types";
+import { addDays, dateKey, formatEventRange, isPendingInvite, monthGridDates, PENDING_EVENT_CLASSES } from "./utils";
+import { eventBlockPresentation, eventDisplayColor } from "./event-color";
+import type { CalendarEvent, CalendarListItem } from "./types";
 
 const MAX_VISIBLE = 3;
 
@@ -14,13 +14,14 @@ type MonthGridProps = {
 	month: Date;
 	today: Date;
 	events: CalendarEvent[];
+	calendars?: readonly CalendarListItem[] | null;
 	currentTime: number;
 	onSelectDay: (day: Date) => void;
 	onOpenDay: (day: Date) => void;
 	onEdit: (event: CalendarEvent) => void;
 };
 
-export function MonthGrid({ month, today, events, currentTime, onSelectDay, onOpenDay, onEdit }: MonthGridProps) {
+export function MonthGrid({ month, today, events, calendars, currentTime, onSelectDay, onOpenDay, onEdit }: MonthGridProps) {
 	const { t } = useLanguage();
 	const dates = useMemo(() => monthGridDates(month), [month]);
 	const monthKey = dateKey(month).slice(0, 7);
@@ -59,11 +60,12 @@ export function MonthGrid({ month, today, events, currentTime, onSelectDay, onOp
 							</button>
 							<div className="relative z-10 space-y-0.5">
 								{list.slice(0, MAX_VISIBLE).map((event) => {
-									const color = normalizeCalendarColor(event.color);
-									const past = new Date(event.endsAt).getTime() <= currentTime;
+									const pending = isPendingInvite(event);
+									const presentation = pending ? null : eventBlockPresentation(eventDisplayColor(event, calendars), new Date(event.endsAt).getTime() <= currentTime);
 									return (
 										<button key={`${event.id}-${event.startsAt}`} type="button" onClick={() => onEdit(event)} title={`${event.title} · ${formatEventRange(event)}`}
-											className={clsx("block w-full truncate rounded px-1.5 py-0.5 text-left text-[11px] font-medium hover:brightness-95", isPendingInvite(event) ? PENDING_EVENT_CLASSES : past ? PAST_EVENT_COLOR_CLASSES[color] : EVENT_COLOR_CLASSES[color])}>
+											className={clsx("block w-full truncate rounded px-1.5 py-0.5 text-left text-[11px] font-medium hover:brightness-95", pending ? PENDING_EVENT_CLASSES : presentation?.className ?? "")}
+											style={presentation?.style}>
 											{event.title}
 										</button>
 									);

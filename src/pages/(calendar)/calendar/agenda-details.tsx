@@ -3,12 +3,13 @@
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
 import { Button } from "@mailflare/plugin-sdk/host/design-system";
 import {
-  AlignLeft, Bell, CalendarClock, Edit04, ExternalLink, MapPin, Trash2, UsersRound, Video,
+  AlignLeft, Bell, CalendarClock, CalendarDays, Edit04, ExternalLink, MapPin, Trash2, UsersRound, Video,
 } from "@mailflare/plugin-sdk/host/components/icons";
 import { displayStoredAttendee, readStoredAttendees } from "../../../system/lib/calendar/stored-attendees";
 import { isPendingInvite } from "./utils";
+import { eventCalendar, eventDisplayColor, opaqueColor } from "./event-color";
 import type { CalendarOccurrenceResponse } from "./utils";
-import type { CalendarEvent } from "./types";
+import type { CalendarEvent, CalendarListItem } from "./types";
 import { InviteResponseButtons, InviteResponseStatus } from "./invite-response";
 import type { InviteAnswer, StoredInviteResult } from "./invite-state";
 import {
@@ -38,6 +39,7 @@ export function AgendaDetailsEmpty({ label }: { label: string }) {
 export function AgendaDetails({
   event,
   today,
+  calendars,
   occurrenceResponses,
   ownAddresses,
   variant = "pane",
@@ -51,6 +53,7 @@ export function AgendaDetails({
 }: {
   event: CalendarEvent;
   today: Date;
+  calendars?: readonly CalendarListItem[] | null;
   occurrenceResponses: Record<string, CalendarOccurrenceResponse[]>;
   ownAddresses: readonly string[];
   variant?: "pane" | "dialog";
@@ -69,6 +72,10 @@ export function AgendaDetails({
   const guests = guestRows(event, readStoredAttendees(event.attendees), occurrenceResponses, ownAddresses);
   const ownAnswer = ownInviteAnswer(event, ownAddresses, guests);
   const { notes, url: meetingUrl } = splitMeetingLink(event.description);
+  const eventCal = calendars?.length ? eventCalendar(event, calendars) : null;
+  const calendar = eventCal && calendars && calendars.length > 1 ? eventCal : null;
+  const hiddenCalendar = !!eventCal && eventCal.isVisible === false;
+  const calendarDot = eventCal ? opaqueColor(eventCal.color) : opaqueColor(eventDisplayColor(event, calendars));
   const schedule = eventScheduleText(event, t, today);
   const repeat = eventRepeatText(event, t);
   const reminder = eventReminderText(event.reminderMinutes, t);
@@ -102,6 +109,7 @@ export function AgendaDetails({
           <div className="space-y-1">
             <h2 className="m-0 break-words text-2xl font-semibold leading-7 tracking-[-0.015em] text-fg">{event.title}</h2>
             {openInvitation && <p className="m-0 text-sm text-fg-muted">{t("invite.pending")}</p>}
+            {hiddenCalendar && <p role="note" className="m-0 text-xs text-fg-muted">{t("calendar.hiddenCalendarHint")}</p>}
           </div>
 
           <div className="space-y-2.5">
@@ -113,6 +121,15 @@ export function AgendaDetails({
                 {reminder && <p className="m-0 flex items-center gap-1.5 text-xs text-fg-muted"><Bell size={13} aria-hidden="true" />{t("calendar.reminder")}: {reminder}</p>}
               </div>
             </div>
+            {calendar && (
+              <div className="flex items-start gap-3 text-sm">
+                <CalendarDays size={16} className="mt-0.5 shrink-0 text-fg-muted" aria-hidden="true" />
+                <p className="m-0 flex min-w-0 items-center gap-2 break-words text-fg-body">
+                  <span className="block size-2.5 shrink-0 rounded-full" style={{ backgroundColor: calendarDot }} aria-hidden="true" />
+                  <span className="min-w-0 break-words">{calendar.name}</span>
+                </p>
+              </div>
+            )}
             {event.location && (
               <div className="flex items-start gap-3 text-sm">
                 <MapPin size={16} className="mt-0.5 shrink-0 text-fg-muted" aria-hidden="true" />

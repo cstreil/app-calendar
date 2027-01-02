@@ -1,13 +1,29 @@
-import { and, eq, isNull, ne } from "drizzle-orm";
-import { davCollections, calendarEvents, users } from "@mailflare/plugin-sdk/host/db/schema";
+import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import { calendarEvents, calendarOptions, davCollections, meetingLinks } from "@mailflare/plugin-sdk/host/db/schema";
 import { isUniqueConstraintError } from "@mailflare/plugin-sdk/host/lib/database-errors";
-import { areaChangesSince, readAreaState } from "@mailflare/plugin-sdk/host/lib/jmap/changes";
+import { areaChangesSince, readAreaState, type AreaState } from "@mailflare/plugin-sdk/host/lib/jmap/changes";
 import type { JmapAreaContext, JmapMethodResult } from "@mailflare/plugin-sdk/host/lib/jmap/area";
-import { calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarMultipleReady, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { planCalendarTimeZoneChange } from "@mailflare/plugin-sdk/host/lib/calendar/timezone-change";
+import {
+	calendarMembershipCondition,
+	createCalendarStatements,
+	createCalendarsBatchStatements,
+	deleteCalendarWithEventsStatements,
+	normalizeCalendarColorInput,
+	listCalendars,
+	setDefaultCalendarStatementsForTarget,
+	updateCalendarStatements,
+	type Calendar,
+	type CalendarError,
+	type CreateCalendarInput,
+} from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
+import { BASE_CALENDAR_SLUG, calendarCollectionId, calendarSlugFromCollectionId } from "@mailflare/plugin-sdk/host/lib/dav/changes";
 import { isValidTimeZone, normalizeTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
+import { recordEventsDeleted } from "../system/lib/calendar/activity";
 import { pointerSegments } from "../system/lib/calendar/jscalendar-validate";
 import { isPlainObject } from "../system/lib/calendar/jscalendar-util";
+import { deepEqualJson } from "../system/lib/calendar/jscalendar";
 import {
 	CALENDAR_LIMITS,
 	calendarCollectionIdFor,
@@ -23,6 +39,8 @@ import {
 const DEFAULT_CALENDAR_NAME = "Mailflare";
 const DEFAULT_COLOR = "#2563eb";
 const WHITE = "#ffffff";
+/** Keeps one Calendar/set destroy atomic: above this many event rows the calendar is refused with tooLarge. */
+const MAX_DESTROY_EVENTS_PER_CALL = 5000;
 
 /** Common CSS color names (plus Mailflare's legacy event color names) mapped to `#rrggbb`. */
 const CSS_COLORS: Record<string, string> = {
@@ -71,32 +89,34 @@ function exposedColor(stored: string | null): string {
 	return DEFAULT_COLOR;
 }
 
-async function loadCalendarRow(ctx: JmapAreaContext): Promise<CalendarRow | undefined> {
-	const [row] = await ctx.db
-		.select({ displayName: davCollections.displayName, description: davCollections.description, color: davCollections.color, sortOrder: davCollections.sortOrder })
-		.from(davCollections)
-		.where(eq(davCollections.id, calendarCollectionIdFor(ctx.userId)))
-		.limit(1);
-	return row;
+function calendarRights(ctx: JmapAreaContext, calendar: Calendar): Record<string, unknown> {
+	return { ...RIGHTS, mayDelete: !calendar.isBase && !calendar.isDefault && ctx.auth.mailboxIds === null };
 }
 
-function calendarObject(ctx: JmapAreaContext, row: CalendarRow | undefined, timeZone: string): Record<string, unknown> {
+function calendarObjectOf(ctx: JmapAreaContext, calendar: Calendar, timeZone: string): Record<string, unknown> {
 	return {
-		id: calendarIdFor(ctx.userId),
-		name: row?.displayName || DEFAULT_CALENDAR_NAME,
-		description: row?.description ?? null,
-		color: exposedColor(row?.color ?? null),
-		sortOrder: row?.sortOrder ?? 0,
+		id: calendar.jmapId,
+		name: calendar.name,
+		description: calendar.description,
+		color: exposedColor(calendar.color),
+		sortOrder: calendar.sortOrder,
 		isSubscribed: true,
-		isVisible: true,
-		isDefault: true,
-		includeInAvailability: "all",
+		isVisible: calendar.isVisible,
+		isDefault: calendar.isDefault,
+		includeInAvailability: calendar.inAvailability ? "all" : "none",
 		defaultAlertsWithTime: null,
 		defaultAlertsWithoutTime: null,
 		timeZone,
 		shareWith: null,
-		myRights: { ...RIGHTS },
+		myRights: calendarRights(ctx, calendar),
 	};
+}
+
+function pickCalendarProperties(value: Record<string, unknown>, properties: unknown): Record<string, unknown> {
+	if (properties === undefined || properties === null) return value;
+	const out: Record<string, unknown> = { id: value.id };
+	for (const name of properties as string[]) if (Object.hasOwn(value, name)) out[name] = value[name];
+	return out;
 }
 
 export async function calendarGet(ctx: JmapAreaContext, args: Record<string, unknown>): Promise<JmapMethodResult> {
@@ -112,25 +132,37 @@ export async function calendarGet(ctx: JmapAreaContext, args: Record<string, unk
 	for (const name of (properties ?? []) as string[]) {
 		if (!CALENDAR_PROPERTIES[name]) return { type: "invalidArguments", description: `Unknown Calendar property ${name}` };
 	}
-	const [row, account, state] = await Promise.all([loadCalendarRow(ctx), loadCalendarAccount(ctx), calendarStateToken(ctx)]);
-	const calendar = calendarObject(ctx, row, account.timeZone);
-	const pick = (value: Record<string, unknown>): Record<string, unknown> => {
-		if (properties === undefined || properties === null) return value;
-		const out: Record<string, unknown> = { id: value.id };
-		for (const name of properties as string[]) if (Object.hasOwn(value, name)) out[name] = value[name];
-		return out;
-	};
+	const [calendars, account, state] = await Promise.all([listCalendars(ctx.db, ctx.userId), loadCalendarAccount(ctx), calendarStateToken(ctx)]);
+	const objects = calendars.map((calendar) => calendarObjectOf(ctx, calendar, account.timeZone));
 	if (ids === undefined || ids === null) {
-		return { accountId: ctx.accountId, state, list: [pick(calendar)], notFound: [] };
+		return { accountId: ctx.accountId, state, list: objects.map((object) => pickCalendarProperties(object, properties)), notFound: [] };
 	}
 	const requested = [...new Set(ids as string[])];
-	const found = requested.includes(calendar.id as string);
-	return {
-		accountId: ctx.accountId,
-		state,
-		list: found ? [pick(calendar)] : [],
-		notFound: requested.filter((id) => id !== calendar.id),
-	};
+	const byId = new Map(objects.map((object) => [object.id as string, object]));
+	const list: Record<string, unknown>[] = [];
+	const notFound: string[] = [];
+	for (const id of requested) {
+		const object = byId.get(id);
+		if (object) list.push(pickCalendarProperties(object, properties));
+		else notFound.push(id);
+	}
+	return { accountId: ctx.accountId, state, list, notFound };
+}
+
+function calendarJmapIdFromCollectionKey(userId: string, key: string): string | null {
+	if (key === calendarCollectionId(userId)) return calendarIdFor(userId);
+	const slug = calendarSlugFromCollectionId(userId, key);
+	if (!slug || slug === BASE_CALENDAR_SLUG) return null;
+	return `cal-${slug}`;
+}
+
+function mapCalendarKeys(userId: string, keys: string[]): string[] {
+	const out: string[] = [];
+	for (const key of keys) {
+		const id = calendarJmapIdFromCollectionKey(userId, key);
+		if (id && !out.includes(id)) out.push(id);
+	}
+	return out;
 }
 
 export async function calendarChanges(ctx: JmapAreaContext, args: Record<string, unknown>): Promise<JmapMethodResult> {
@@ -139,17 +171,14 @@ export async function calendarChanges(ctx: JmapAreaContext, args: Record<string,
 	if (maxChanges === "invalid") return { type: "invalidArguments", description: "maxChanges must be a positive integer" };
 	const result = await areaChangesSince(ctx.env, "calendars", ctx.userId, args.sinceState, maxChanges, { kind: "collection" });
 	if (result === "cannotCalculateChanges") return { type: "cannotCalculateChanges" };
-	const collectionId = calendarCollectionIdFor(ctx.userId);
-	const id = calendarIdFor(ctx.userId);
-	const mapIds = (keys: string[]) => keys.filter((key) => key === collectionId).map(() => id);
 	return {
 		accountId: ctx.accountId,
 		oldState: args.sinceState,
 		newState: result.newState,
 		hasMoreChanges: result.hasMoreChanges,
-		created: mapIds(result.created),
-		updated: mapIds(result.updated),
-		destroyed: mapIds(result.destroyed),
+		created: mapCalendarKeys(ctx.userId, result.created),
+		updated: mapCalendarKeys(ctx.userId, result.updated),
+		destroyed: mapCalendarKeys(ctx.userId, result.destroyed),
 	};
 }
 
@@ -228,29 +257,480 @@ function applyCalendarPatch(
 	return { ok: true, next, changed };
 }
 
-export async function calendarSet(ctx: JmapAreaContext, args: Record<string, unknown>): Promise<JmapMethodResult> {
-	if (!(await calendarSchemaReady(ctx.db))) return { type: "accountNotSupportedByMethod" };
-	if (args.ifInState !== undefined && args.ifInState !== null && typeof args.ifInState !== "string") return { type: "invalidArguments", description: "ifInState must be a state string" };
-	if (args.onDestroyRemoveEvents !== undefined && args.onDestroyRemoveEvents !== null && typeof args.onDestroyRemoveEvents !== "boolean") return { type: "invalidArguments", description: "onDestroyRemoveEvents must be a boolean" };
-	if (args.onSuccessSetIsDefault !== undefined && args.onSuccessSetIsDefault !== null && typeof args.onSuccessSetIsDefault !== "string") return { type: "invalidArguments", description: "onSuccessSetIsDefault must be an id or null" };
-	for (const key of ["create", "update"] as const) {
-		if (args[key] !== undefined && args[key] !== null && !isPlainObject(args[key])) return { type: "invalidArguments", description: `${key} must be an object` };
+type MultiCalendarPatch = {
+	name: string;
+	description: string | null;
+	color: string;
+	sortOrder: number;
+	isVisible: boolean;
+	includeInAvailability: "all" | "none";
+	timeZone: string;
+};
+
+function applyMultiCalendarPatch(
+	current: Record<string, unknown>,
+	flower: { accountTimeZone: string; multipleReady: boolean },
+	patch: unknown,
+): { ok: true; next: MultiCalendarPatch; metadataChanged: boolean; optionsChanged: boolean; timeZoneChanged: boolean } | { ok: false; error: Record<string, unknown> } {
+	if (!isPlainObject(patch)) return { ok: false, error: { type: "invalidPatch", description: "The update must be an object" } };
+	const items: { tokens: string[]; value: unknown; key: string }[] = [];
+	for (const [key, value] of Object.entries(patch)) {
+		const tokens = pointerSegments(key);
+		if (!tokens) return { ok: false, error: { type: "invalidPatch", description: `Invalid patch path ${key}` } };
+		items.push({ tokens, value, key });
 	}
-	if (args.destroy !== undefined && args.destroy !== null && (!Array.isArray(args.destroy) || args.destroy.some((id) => typeof id !== "string"))) {
-		return { type: "invalidArguments", description: "destroy must be an array of ids" };
+	for (const a of items) {
+		for (const b of items) {
+			if (a === b) continue;
+			if (a.tokens.length < b.tokens.length && a.tokens.every((token, index) => token === b.tokens[index])) {
+				return { ok: false, error: { type: "invalidPatch", description: `Patch paths ${a.key} and ${b.key} overlap` } };
+			}
+		}
 	}
+	const copy = JSON.parse(JSON.stringify(current)) as Record<string, unknown>;
+	for (const { tokens, value } of items) {
+		let target: unknown = copy;
+		for (let index = 0; index < tokens.length - 1; index++) {
+			if (!isPlainObject(target) || !Object.hasOwn(target, tokens[index])) {
+				return { ok: false, error: { type: "invalidPatch", description: "Patch path parent does not exist" } };
+			}
+			target = target[tokens[index]];
+		}
+		if (!isPlainObject(target)) return { ok: false, error: { type: "invalidPatch", description: "Patch path references a non-object" } };
+		const last = tokens[tokens.length - 1];
+		if (value === null) delete target[last];
+		else target[last] = value;
+	}
+	const invalid: string[] = [];
+	const forbidden: string[] = [];
+	for (const key of Object.keys(copy)) if (!CALENDAR_PROPERTIES[key]) invalid.push(key);
+	if (copy.id !== current.id) invalid.push("id");
+	if (copy.isSubscribed !== true) invalid.push("isSubscribed");
+	if (!deepEqualJson(copy.myRights ?? null, current.myRights ?? null)) invalid.push("myRights");
+	if (copy.isDefault !== current.isDefault) invalid.push("isDefault");
+	if (copy.defaultAlertsWithTime !== null && copy.defaultAlertsWithTime !== undefined) invalid.push("defaultAlertsWithTime");
+	if (copy.defaultAlertsWithoutTime !== null && copy.defaultAlertsWithoutTime !== undefined) invalid.push("defaultAlertsWithoutTime");
+	if (copy.shareWith !== null && copy.shareWith !== undefined) forbidden.push("shareWith");
+	const name = copy.name;
+	if (typeof name !== "string" || name.length === 0 || new TextEncoder().encode(name).byteLength > 255) invalid.push("name");
+	const description = copy.description === undefined ? null : copy.description;
+	if (description !== null && typeof description !== "string") invalid.push("description");
+	const sortOrder = copy.sortOrder === undefined || copy.sortOrder === null ? 0 : copy.sortOrder;
+	if (typeof sortOrder !== "number" || !Number.isInteger(sortOrder) || sortOrder < 0 || sortOrder >= 2 ** 31) invalid.push("sortOrder");
+	const nextColor = storedColor(copy.color === undefined || copy.color === null ? DEFAULT_COLOR : copy.color);
+	if (!nextColor) invalid.push("color");
+	if (typeof copy.isVisible !== "boolean") invalid.push("isVisible");
+	const includeInAvailability = copy.includeInAvailability;
+	if (includeInAvailability !== "all" && includeInAvailability !== "none") invalid.push("includeInAvailability");
+	const timeZone = copy.timeZone;
+	if (typeof timeZone !== "string" || !isValidTimeZone(timeZone)) invalid.push("timeZone");
+	if (!flower.multipleReady && (copy.isVisible !== true || includeInAvailability !== "all")) invalid.push(copy.isVisible !== true ? "isVisible" : "includeInAvailability");
+	if (forbidden.length) return { ok: false, error: { type: "forbidden", properties: forbidden, description: "Calendar sharing is not supported" } };
+	if (invalid.length) return { ok: false, error: { type: "invalidProperties", properties: [...new Set(invalid)], description: "Invalid calendar properties" } };
+	const next: MultiCalendarPatch = {
+		name: name as string,
+		description: description as string | null,
+		color: nextColor!,
+		sortOrder: sortOrder as number,
+		isVisible: copy.isVisible as boolean,
+		includeInAvailability: includeInAvailability as "all" | "none",
+		timeZone: timeZone as string,
+	};
+	const currentStoredColor = current.color ? storedColor(current.color) ?? `${DEFAULT_COLOR}ff` : `${DEFAULT_COLOR}ff`;
+	const metadataChanged = next.name !== String(current.name ?? DEFAULT_CALENDAR_NAME)
+		|| (next.description ?? null) !== (current.description ?? null)
+		|| next.color !== currentStoredColor
+		|| next.sortOrder !== Number(current.sortOrder ?? 0);
+	const optionsChanged = next.isVisible !== Boolean(current.isVisible)
+		|| next.includeInAvailability !== String(current.includeInAvailability ?? "all");
+	const timeZoneChanged = normalizeTimeZone(next.timeZone) !== normalizeTimeZone(flower.accountTimeZone);
+	return { ok: true, next, metadataChanged, optionsChanged, timeZoneChanged };
+}
+
+function calendarErrorToSet(error: CalendarError, description?: string): Record<string, unknown> {
+	switch (error) {
+		case "notFound":
+		case "destinationNotFound":
+			return { type: "notFound", description: "Calendar not found" };
+		case "invalidName":
+			return { type: "invalidProperties", properties: ["name"], description: "Invalid calendar name" };
+		case "invalidColor":
+			return { type: "invalidProperties", properties: ["color"], description: "Invalid calendar color" };
+		case "invalidSortOrder":
+			return { type: "invalidProperties", properties: ["sortOrder"], description: "Invalid sort order" };
+		case "invalidSlug":
+			return { type: "invalidProperties", properties: ["name"], description: "Invalid calendar name" };
+		case "slugTaken":
+			return { type: "invalidProperties", properties: ["name"], description: "A calendar with this name already exists" };
+		case "invalidInput":
+			return { type: "invalidProperties", properties: [], description: description ?? "Invalid calendar properties" };
+		case "limitReached":
+			return { type: "overQuota", description: "This account has reached the maximum number of calendars" };
+		case "cannotDeleteBase":
+			return { type: "forbidden", description: "The base calendar cannot be destroyed" };
+		case "cannotDeleteDefault":
+			return { type: "forbidden", description: "The default calendar cannot be destroyed" };
+		case "unavailable":
+			return { type: "forbidden", description: "Multiple calendars are not available before the database update" };
+		default:
+			return { type: "invalidProperties", properties: [], description: description ?? "Invalid calendar operation" };
+	}
+}
+
+function resolveCalendarRef(ctx: JmapAreaContext, local: Map<string, string>, raw: string): string | null {
+	if (!raw.startsWith("#")) return raw;
+	const key = raw.slice(1);
+	if (local.has(key)) return local.get(key)!;
+	return Object.hasOwn(ctx.createdIds, key) ? ctx.createdIds[key] : null;
+}
+
+const CREATE_CALENDAR_KEYS = new Set([
+	"name", "description", "color", "sortOrder", "isVisible", "includeInAvailability", "timeZone",
+	"isSubscribed", "isDefault", "defaultAlertsWithTime", "defaultAlertsWithoutTime", "shareWith",
+]);
+
+async function calendarSetMultiple(
+	ctx: JmapAreaContext,
+	args: Record<string, unknown>,
+	stateBefore: AreaState,
+): Promise<JmapMethodResult> {
+	const createMap = isPlainObject(args.create) ? args.create as Record<string, unknown> : {};
+	const updateMap = isPlainObject(args.update) ? args.update as Record<string, unknown> : {};
+	const destroyIds = [...new Set(Array.isArray(args.destroy) ? args.destroy as string[] : [])];
+	const canManage = ctx.auth.mailboxIds === null;
+	const [calendars, account] = await Promise.all([listCalendars(ctx.db, ctx.userId), loadCalendarAccount(ctx)]);
+	const byJmap = new Map(calendars.map((calendar) => [calendar.jmapId, calendar]));
+	const oldDefault = calendars.find((calendar) => calendar.isDefault) ?? null;
+	const notCreated: Record<string, Record<string, unknown>> = {};
+	const notUpdated: Record<string, Record<string, unknown>> = {};
+	const notDestroyed: Record<string, Record<string, unknown>> = {};
+	const created: Record<string, Record<string, unknown>> = {};
+	const updated: Record<string, Record<string, unknown> | null> = {};
+	const createdByJmap = new Map<string, { creationId: string; calendar: Calendar }>();
+	const createdIdsLocal = new Map<string, string>();
+	const createdSlugs: string[] = [];
+	const createdCalendars: Calendar[] = [];
+	const statements: unknown[] = [];
+	let destroyedCandidates: string[] = [];
+	const destroyCleanup = new Map<string, { id: string; attendees: string | null }[]>();
+	let destroyEventBudget = MAX_DESTROY_EVENTS_PER_CALL;
+	let targetTimeZone: string | null = null;
+
+	for (const [creationId, raw] of Object.entries(createMap)) {
+		if (!canManage) {
+			notCreated[creationId] = { type: "forbidden", description: "Creating calendars needs a key that is not limited to mailboxes" };
+			continue;
+		}
+		if (!isPlainObject(raw)) {
+			notCreated[creationId] = { type: "invalidProperties", properties: [], description: "A created calendar must be an object" };
+			continue;
+		}
+		const invalid: string[] = [];
+		const forbidden: string[] = [];
+		for (const key of Object.keys(raw)) {
+			if (key === "id" || key === "slug") invalid.push(key);
+			else if (!CREATE_CALENDAR_KEYS.has(key)) invalid.push(key);
+		}
+		if (raw.isSubscribed !== undefined && raw.isSubscribed !== null && raw.isSubscribed !== true) invalid.push("isSubscribed");
+		if (raw.isDefault !== undefined && raw.isDefault !== null && raw.isDefault !== false) invalid.push("isDefault");
+		if (raw.defaultAlertsWithTime !== undefined && raw.defaultAlertsWithTime !== null) invalid.push("defaultAlertsWithTime");
+		if (raw.defaultAlertsWithoutTime !== undefined && raw.defaultAlertsWithoutTime !== null) invalid.push("defaultAlertsWithoutTime");
+		if (raw.shareWith !== undefined && raw.shareWith !== null) forbidden.push("shareWith");
+		if (typeof raw.name !== "string" || !raw.name.trim()) invalid.push("name");
+		if (raw.description !== undefined && raw.description !== null && typeof raw.description !== "string") invalid.push("description");
+		if (raw.sortOrder !== undefined && raw.sortOrder !== null
+			&& (typeof raw.sortOrder !== "number" || !Number.isInteger(raw.sortOrder) || raw.sortOrder < 0 || raw.sortOrder >= 2 ** 31)) invalid.push("sortOrder");
+		if (raw.color !== undefined && raw.color !== null && !storedColor(raw.color)) invalid.push("color");
+		if (raw.isVisible !== undefined && typeof raw.isVisible !== "boolean") invalid.push("isVisible");
+		let includeInAvailability: "all" | "none" = "all";
+		if (raw.includeInAvailability !== undefined) {
+			if (raw.includeInAvailability === "all" || raw.includeInAvailability === "none") includeInAvailability = raw.includeInAvailability;
+			else invalid.push("includeInAvailability");
+		}
+		if (raw.timeZone !== undefined && raw.timeZone !== null
+			&& (typeof raw.timeZone !== "string" || !isValidTimeZone(raw.timeZone) || normalizeTimeZone(raw.timeZone) !== normalizeTimeZone(account.timeZone))) invalid.push("timeZone");
+		if (forbidden.length) {
+			notCreated[creationId] = { type: "forbidden", properties: forbidden, description: "Calendar sharing is not supported" };
+			continue;
+		}
+		if (invalid.length) {
+			notCreated[creationId] = { type: "invalidProperties", properties: [...new Set(invalid)], description: "Invalid calendar properties" };
+			continue;
+		}
+		const input: CreateCalendarInput = {
+			name: raw.name as string,
+			...(typeof raw.description === "string" || raw.description === null ? { description: raw.description as string | null } : {}),
+			...(typeof raw.color === "string" ? { color: raw.color } : {}),
+			...(typeof raw.sortOrder === "number" ? { sortOrder: raw.sortOrder } : {}),
+			...(typeof raw.isVisible === "boolean" ? { isVisible: raw.isVisible } : {}),
+			inAvailability: includeInAvailability === "all",
+		};
+		const built = await createCalendarStatements(ctx.db, ctx.userId, input, { reservedSlugs: createdSlugs, reservedCount: createdSlugs.length });
+		if (!built.ok) {
+			notCreated[creationId] = calendarErrorToSet(built.error);
+			continue;
+		}
+		createdCalendars.push(built.calendar);
+		createdSlugs.push(built.calendar.slug);
+		createdIdsLocal.set(creationId, built.calendar.jmapId);
+		createdByJmap.set(built.calendar.jmapId, { creationId, calendar: built.calendar });
+		created[creationId] = calendarObjectOf(ctx, built.calendar, account.timeZone);
+	}
+	if (createdCalendars.length) statements.push(...createCalendarsBatchStatements(ctx.db, ctx.userId, createdCalendars));
+
+	const resolvedDestroy = new Map<string, string>();
+	const destroyTargets = new Set<string>();
+	for (const raw of destroyIds) {
+		const resolved = resolveCalendarRef(ctx, createdIdsLocal, raw) ?? raw;
+		resolvedDestroy.set(raw, resolved);
+		destroyTargets.add(resolved);
+	}
+	const destroySet = new Set(destroyTargets);
+
+	for (const [rawTargetId, rawPatch] of Object.entries(updateMap)) {
+		const targetId = resolveCalendarRef(ctx, createdIdsLocal, rawTargetId) ?? rawTargetId;
+		if (destroySet.has(targetId)) {
+			notUpdated[targetId] = { type: "willDestroy", description: "The calendar is also being destroyed in this call" };
+			continue;
+		}
+		const existingCurrent = byJmap.get(targetId);
+		const createdEntry = existingCurrent ? null : createdByJmap.get(targetId) ?? null;
+		const current = existingCurrent ?? createdEntry?.calendar ?? null;
+		if (!current) {
+			notUpdated[targetId] = { type: "notFound", description: "Calendar not found" };
+			continue;
+		}
+		if (!canManage && !current.isBase) {
+			notUpdated[targetId] = { type: "forbidden", description: "Changing further calendars needs a key that is not limited to mailboxes" };
+			continue;
+		}
+		const currentObject = calendarObjectOf(ctx, current, account.timeZone);
+		const parsed = applyMultiCalendarPatch(currentObject, { accountTimeZone: account.timeZone, multipleReady: true }, rawPatch);
+		if (!parsed.ok) {
+			notUpdated[targetId] = parsed.error;
+			continue;
+		}
+		if (!canManage && parsed.optionsChanged) {
+			notUpdated[targetId] = { type: "forbidden", properties: ["isVisible", "includeInAvailability"], description: "Calendar options need a key that is not limited to mailboxes" };
+			continue;
+		}
+		if (createdEntry) {
+			const now = wholeSecondNow();
+			const storedColorValue = storedColor(parsed.next.color) ?? `${DEFAULT_COLOR}ff`;
+			const inAvailability = parsed.next.includeInAvailability === "all";
+			if (parsed.metadataChanged) {
+				statements.push(ctx.db.update(davCollections).set({
+					displayName: parsed.next.name,
+					description: parsed.next.description,
+					color: storedColorValue,
+					sortOrder: parsed.next.sortOrder,
+					updatedAt: now,
+				}).where(and(eq(davCollections.id, current.id), eq(davCollections.userId, ctx.userId))));
+			}
+			if (parsed.optionsChanged) {
+				statements.push(ctx.db.insert(calendarOptions).values({
+					collectionId: current.id,
+					userId: ctx.userId,
+					isVisible: parsed.next.isVisible,
+					inAvailability,
+					isDefault: current.isDefault,
+				}).onConflictDoUpdate({
+					target: calendarOptions.collectionId,
+					set: { isVisible: parsed.next.isVisible, inAvailability },
+				}));
+			}
+			const nextCalendar: Calendar = {
+				...current,
+				...(parsed.metadataChanged ? {
+					name: parsed.next.name,
+					description: parsed.next.description,
+					color: exposedColor(storedColorValue),
+					sortOrder: parsed.next.sortOrder,
+				} : {}),
+				...(parsed.optionsChanged ? { isVisible: parsed.next.isVisible, inAvailability } : {}),
+			};
+			createdEntry.calendar = nextCalendar;
+			created[createdEntry.creationId] = calendarObjectOf(ctx, nextCalendar, account.timeZone);
+			if (parsed.timeZoneChanged) targetTimeZone = parsed.next.timeZone;
+			updated[targetId] = null;
+			continue;
+		}
+		const built = await updateCalendarStatements(ctx.db, ctx.userId, current.id, {
+			name: parsed.next.name,
+			description: parsed.next.description,
+			color: parsed.next.color,
+			sortOrder: parsed.next.sortOrder,
+			isVisible: parsed.next.isVisible,
+			inAvailability: parsed.next.includeInAvailability === "all",
+		});
+		if (!built.ok) {
+			notUpdated[targetId] = calendarErrorToSet(built.error);
+			continue;
+		}
+		if (parsed.timeZoneChanged) targetTimeZone = parsed.next.timeZone;
+		statements.push(...built.statements);
+		updated[targetId] = null;
+	}
+
+	if (targetTimeZone && normalizeTimeZone(targetTimeZone) !== normalizeTimeZone(account.timeZone)) {
+		const planned = await planCalendarTimeZoneChange(ctx.db, {
+			userId: ctx.userId,
+			oldTimeZone: account.timeZone,
+			newTimeZone: targetTimeZone,
+			now: wholeSecondNow(),
+		});
+		statements.push(...planned.statements);
+	}
+
+	for (const raw of destroyIds) {
+		const targetId = resolvedDestroy.get(raw) ?? raw;
+		if (!canManage) {
+			notDestroyed[targetId] = { type: "forbidden", description: "Deleting calendars needs a key that is not limited to mailboxes" };
+			continue;
+		}
+		const target = byJmap.get(targetId) ?? createdByJmap.get(targetId)?.calendar ?? null;
+		if (!target) {
+			notDestroyed[targetId] = { type: "notFound", description: "Calendar not found" };
+			continue;
+		}
+		if (target.isBase) {
+			notDestroyed[targetId] = { type: "forbidden", description: "The base calendar cannot be destroyed" };
+			continue;
+		}
+		if (target.isDefault) {
+			notDestroyed[targetId] = { type: "forbidden", description: "The default calendar cannot be destroyed" };
+			continue;
+		}
+		const removeEvents = args.onDestroyRemoveEvents === true;
+		if (!removeEvents) {
+			const any = await ctx.db
+				.select({ id: calendarEvents.id })
+				.from(calendarEvents)
+				.where(and(eq(calendarEvents.userId, ctx.userId), calendarMembershipCondition(ctx.userId, target)))
+				.limit(1);
+			if (any.length) {
+				notDestroyed[targetId] = { type: "calendarHasEvent", description: "The calendar still has events; set onDestroyRemoveEvents to destroy them" };
+				continue;
+			}
+		} else {
+			const rows = await ctx.db
+				.select({ id: calendarEvents.id, attendees: calendarEvents.attendees })
+				.from(calendarEvents)
+				.where(and(eq(calendarEvents.userId, ctx.userId), calendarMembershipCondition(ctx.userId, target)))
+				.orderBy(asc(calendarEvents.id))
+				.limit(destroyEventBudget + 1);
+			if (rows.length > destroyEventBudget) {
+				notDestroyed[targetId] = {
+					type: "tooLarge",
+					description: `The calendar has too many events to destroy in one request (at most ${MAX_DESTROY_EVENTS_PER_CALL} events across the call); empty it before destroying it`,
+				};
+				continue;
+			}
+			if (rows.length) {
+				destroyEventBudget -= rows.length;
+				destroyCleanup.set(targetId, rows);
+			}
+		}
+		// One guarded DELETE by membership (dependent rows cascade) plus the final calendar row delete.
+		statements.push(...deleteCalendarWithEventsStatements(ctx.db, ctx.userId, target));
+		destroyedCandidates.push(targetId);
+	}
+
+	let createdDefaultId: string | null = null;
+	const callFailed = Object.keys(notCreated).length > 0 || Object.keys(notUpdated).length > 0 || Object.keys(notDestroyed).length > 0;
+	if (typeof args.onSuccessSetIsDefault === "string" && canManage && !callFailed) {
+		const resolved = resolveCalendarRef(ctx, createdIdsLocal, args.onSuccessSetIsDefault);
+		const target = resolved && !destroySet.has(resolved) ? byJmap.get(resolved) ?? createdByJmap.get(resolved)?.calendar ?? null : null;
+		if (target && !target.isDefault) {
+			const built = await setDefaultCalendarStatementsForTarget(ctx.db, ctx.userId, target);
+			if (built.ok) {
+				statements.push(...built.statements);
+				if (createdByJmap.has(target.jmapId)) createdDefaultId = target.jmapId;
+				else updated[target.jmapId] = { ...(updated[target.jmapId] ?? {}), isDefault: true };
+				if (oldDefault && oldDefault.jmapId !== target.jmapId) updated[oldDefault.jmapId] = { ...(updated[oldDefault.jmapId] ?? {}), isDefault: false };
+			}
+		}
+	}
+
+	if (statements.length) {
+		const batch: unknown[] = [];
+		if (typeof args.ifInState === "string") batch.push(...stateGuardStatements(ctx.db, calendarCollectionIdFor(ctx.userId), stateBefore.epoch, stateBefore.seq));
+		batch.push(...statements);
+		try {
+			const lockKey = (ctx.env as { DB?: object }).DB ?? ctx.env;
+			await withCalendarWriteLock(lockKey, () => ctx.db.batch(batch as never));
+		} catch (error) {
+			if (!isUniqueConstraintError(error)) throw error;
+			const current = await readAreaState(ctx.env, "calendars", ctx.userId);
+			if (typeof args.ifInState === "string" && current.state !== stateBefore.state) return { type: "stateMismatch", description: "Calendar changes happened since the state was read" };
+			throw error;
+		}
+	}
+	if (destroyedCandidates.length) {
+		const byCollection = new Map<string, string>();
+		for (const jmapId of destroyedCandidates) {
+			const collectionId = byJmap.get(jmapId)?.id ?? createdByJmap.get(jmapId)?.calendar.id;
+			if (collectionId) byCollection.set(collectionId, jmapId);
+		}
+		const stillThere = byCollection.size
+			? await ctx.db.select({ id: davCollections.id }).from(davCollections).where(and(
+				eq(davCollections.userId, ctx.userId),
+				inArray(davCollections.id, [...byCollection.keys()]),
+			))
+			: [];
+		const remaining = new Set(stillThere.map((row) => byCollection.get(row.id)).filter((id): id is string => !!id));
+		destroyedCandidates = destroyedCandidates.filter((id) => !remaining.has(id));
+		for (const id of remaining) if (!notDestroyed[id]) notDestroyed[id] = { type: "forbidden", description: "The calendar could not be destroyed" };
+		for (const id of destroyedCandidates) {
+			const rows = destroyCleanup.get(id);
+			if (!rows?.length) continue;
+			await recordEventsDeleted(ctx.env, ctx.userId, rows).catch((cause) => console.error("Recording deleted events failed", cause));
+			const eventIds = rows.map((row) => row.id);
+			for (let offset = 0; offset < eventIds.length; offset += 80) {
+				try {
+					await ctx.db.update(meetingLinks)
+						.set({ status: "cancelled", updatedAt: new Date() })
+						.where(and(
+							eq(meetingLinks.userId, ctx.userId),
+							inArray(meetingLinks.eventId, eventIds.slice(offset, offset + 80)),
+							ne(meetingLinks.status, "cancelled"),
+						));
+				} catch (cause) {
+					console.error("Cancelling meeting links failed", cause);
+				}
+			}
+		}
+	}
+
+	for (const [creationId, jmapId] of createdIdsLocal) ctx.createdIds[creationId] = jmapId;
+	if (createdDefaultId) {
+		const entry = createdByJmap.get(createdDefaultId);
+		if (entry) {
+			created[entry.creationId].isDefault = true;
+			created[entry.creationId].myRights = calendarRights(ctx, { ...entry.calendar, isDefault: true });
+		}
+	}
+	const stateAfter = await readAreaState(ctx.env, "calendars", ctx.userId);
+	const response: Record<string, unknown> = { accountId: ctx.accountId, oldState: stateBefore.state, newState: stateAfter.state };
+	if (Object.keys(created).length) response.created = created;
+	if (Object.keys(updated).length) response.updated = updated;
+	if (destroyedCandidates.length) response.destroyed = destroyedCandidates;
+	if (Object.keys(notCreated).length) response.notCreated = notCreated;
+	if (Object.keys(notUpdated).length) response.notUpdated = notUpdated;
+	if (Object.keys(notDestroyed).length) response.notDestroyed = notDestroyed;
+	return response;
+}
+
+async function calendarSetLegacy(
+	ctx: JmapAreaContext,
+	args: Record<string, unknown>,
+	stateBefore: AreaState,
+): Promise<JmapMethodResult> {
 	const createMap = isPlainObject(args.create) ? args.create : {};
 	const updateMap = isPlainObject(args.update) ? args.update : {};
 	const destroyIds = [...new Set(Array.isArray(args.destroy) ? args.destroy as string[] : [])];
-	const total = Object.keys(createMap).length + Object.keys(updateMap).length + destroyIds.length;
-	if (total > CALENDAR_LIMITS.maxObjectsInSet) return { type: "requestTooLarge" };
-
-	const stateBefore = await readAreaState(ctx.env, "calendars", ctx.userId);
-	if (typeof args.ifInState === "string" && args.ifInState !== stateBefore.state) {
-		return { type: "stateMismatch", description: "Calendar changes happened since the state was read" };
-	}
 	const [row, account] = await Promise.all([loadCalendarRow(ctx), loadCalendarAccount(ctx)]);
-	const current = calendarObject(ctx, row, account.timeZone);
+	const current = legacyCalendarObject(ctx, row, account.timeZone);
 	const calendarId = calendarIdFor(ctx.userId);
 	const notCreated: Record<string, Record<string, unknown>> = {};
 	const notUpdated: Record<string, Record<string, unknown>> = {};
@@ -324,3 +804,64 @@ export async function calendarSet(ctx: JmapAreaContext, args: Record<string, unk
 	if (Object.keys(notDestroyed).length) response.notDestroyed = notDestroyed;
 	return response;
 }
+
+async function loadCalendarRow(ctx: JmapAreaContext): Promise<CalendarRow | undefined> {
+	const [row] = await ctx.db
+		.select({ displayName: davCollections.displayName, description: davCollections.description, color: davCollections.color, sortOrder: davCollections.sortOrder })
+		.from(davCollections)
+		.where(eq(davCollections.id, calendarCollectionIdFor(ctx.userId)))
+		.limit(1);
+	return row;
+}
+
+function legacyCalendarObject(ctx: JmapAreaContext, row: CalendarRow | undefined, timeZone: string): Record<string, unknown> {
+	return {
+		id: calendarIdFor(ctx.userId),
+		name: row?.displayName || DEFAULT_CALENDAR_NAME,
+		description: row?.description ?? null,
+		color: exposedColor(row?.color ?? null),
+		sortOrder: row?.sortOrder ?? 0,
+		isSubscribed: true,
+		isVisible: true,
+		isDefault: true,
+		includeInAvailability: "all",
+		defaultAlertsWithTime: null,
+		defaultAlertsWithoutTime: null,
+		timeZone,
+		shareWith: null,
+		myRights: { ...RIGHTS },
+	};
+}
+
+export async function calendarSet(ctx: JmapAreaContext, args: Record<string, unknown>): Promise<JmapMethodResult> {
+	if (!(await calendarSchemaReady(ctx.db))) return { type: "accountNotSupportedByMethod" };
+	if (args.ifInState !== undefined && args.ifInState !== null && typeof args.ifInState !== "string") return { type: "invalidArguments", description: "ifInState must be a state string" };
+	if (args.onDestroyRemoveEvents !== undefined && args.onDestroyRemoveEvents !== null && typeof args.onDestroyRemoveEvents !== "boolean") return { type: "invalidArguments", description: "onDestroyRemoveEvents must be a boolean" };
+	if (args.onSuccessSetIsDefault !== undefined && args.onSuccessSetIsDefault !== null && typeof args.onSuccessSetIsDefault !== "string") return { type: "invalidArguments", description: "onSuccessSetIsDefault must be an id or null" };
+	for (const key of ["create", "update"] as const) {
+		if (args[key] !== undefined && args[key] !== null && !isPlainObject(args[key])) return { type: "invalidArguments", description: `${key} must be an object` };
+	}
+	if (args.destroy !== undefined && args.destroy !== null && (!Array.isArray(args.destroy) || args.destroy.some((id) => typeof id !== "string"))) {
+		return { type: "invalidArguments", description: "destroy must be an array of ids" };
+	}
+	const createMap = isPlainObject(args.create) ? args.create : {};
+	const updateMap = isPlainObject(args.update) ? args.update : {};
+	const destroyIds = [...new Set(Array.isArray(args.destroy) ? args.destroy as string[] : [])];
+	const total = Object.keys(createMap).length + Object.keys(updateMap).length + destroyIds.length;
+	if (total > CALENDAR_LIMITS.maxObjectsInSet) return { type: "requestTooLarge" };
+
+	const stateBefore = await readAreaState(ctx.env, "calendars", ctx.userId);
+	if (typeof args.ifInState === "string" && args.ifInState !== stateBefore.state) {
+		return { type: "stateMismatch", description: "Calendar changes happened since the state was read" };
+	}
+	if (!(await calendarMultipleReady(ctx.db))) return calendarSetLegacy(ctx, args, stateBefore);
+	if (typeof args.ifInState === "string") return calendarSetMultiple(ctx, args, stateBefore);
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await calendarSetMultiple(ctx, args, await readAreaState(ctx.env, "calendars", ctx.userId));
+		} catch (error) {
+			if (!isUniqueConstraintError(error) || attempt >= 1) throw error;
+		}
+	}
+}
+

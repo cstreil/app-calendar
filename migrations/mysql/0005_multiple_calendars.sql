@@ -57,3 +57,64 @@ CREATE TRIGGER dav_changes_calendar_options_ad AFTER DELETE ON calendar_options 
 BEGIN
 	INSERT INTO dav_changes (collection_id, object_key, change_type) VALUES (CONCAT('cal:', OLD.user_id), OLD.collection_id, 'updated');
 END;
+--> statement-breakpoint
+-- A changed event colour or colour flag makes a stored body stale; PUT writes its new hash afterwards.
+DROP TRIGGER IF EXISTS dav_calendar_event_color_hash_au;
+--> statement-breakpoint
+CREATE TRIGGER dav_calendar_event_color_hash_au AFTER UPDATE ON calendar_events FOR EACH ROW
+BEGIN
+	IF NOT (CAST(OLD.color AS BINARY) <=> CAST(NEW.color AS BINARY)) OR NOT (OLD.use_calendar_color <=> NEW.use_calendar_color) THEN
+		UPDATE dav_calendar_objects
+		SET rows_hash = ''
+		WHERE CAST(user_id AS BINARY) = CAST(NEW.user_id AS BINARY)
+			AND CAST(id AS BINARY) = CAST(COALESCE(NEW.dav_object_id, NEW.id) AS BINARY);
+	END IF;
+END;
+--> statement-breakpoint
+-- Changing a calendar's own colour stales stored bodies that still carry a COLOR, and logs those events updated.
+-- Bodies without a COLOR stay untouched, and events with their own colour keep theirs.
+DROP TRIGGER IF EXISTS dav_calendar_collection_color_hash_ai;
+--> statement-breakpoint
+DROP TRIGGER IF EXISTS dav_calendar_collection_color_hash_au;
+--> statement-breakpoint
+CREATE TRIGGER dav_calendar_collection_color_hash_ai AFTER INSERT ON dav_collections FOR EACH ROW
+BEGIN
+	IF NEW.kind = 'calendar' AND NEW.color IS NOT NULL THEN
+		UPDATE dav_calendar_objects obj
+		JOIN calendar_events ev ON ev.id = obj.id AND ev.user_id = obj.user_id
+		SET obj.rows_hash = ''
+		WHERE CAST(obj.user_id AS BINARY) = CAST(NEW.user_id AS BINARY)
+			AND ev.use_calendar_color = 1
+			AND UPPER(COALESCE(obj.body, '')) LIKE '%COLOR:%'
+			AND (CAST(ev.calendar_id AS BINARY) = CAST(NEW.id AS BINARY) OR (CAST(NEW.id AS BINARY) = CAST(CONCAT('cal:', NEW.user_id) AS BINARY) AND ev.calendar_id IS NULL));
+		INSERT INTO dav_changes (collection_id, object_key, change_type)
+		SELECT CONCAT('cal:', obj.user_id), obj.id, 'updated'
+		FROM dav_calendar_objects obj
+		JOIN calendar_events ev ON ev.id = obj.id AND ev.user_id = obj.user_id
+		WHERE CAST(obj.user_id AS BINARY) = CAST(NEW.user_id AS BINARY)
+			AND ev.use_calendar_color = 1
+			AND UPPER(COALESCE(obj.body, '')) LIKE '%COLOR:%'
+			AND (CAST(ev.calendar_id AS BINARY) = CAST(NEW.id AS BINARY) OR (CAST(NEW.id AS BINARY) = CAST(CONCAT('cal:', NEW.user_id) AS BINARY) AND ev.calendar_id IS NULL));
+	END IF;
+END;
+--> statement-breakpoint
+CREATE TRIGGER dav_calendar_collection_color_hash_au AFTER UPDATE ON dav_collections FOR EACH ROW
+BEGIN
+	IF OLD.kind = 'calendar' AND NEW.kind = 'calendar' AND NOT (CAST(OLD.color AS BINARY) <=> CAST(NEW.color AS BINARY)) THEN
+		UPDATE dav_calendar_objects obj
+		JOIN calendar_events ev ON ev.id = obj.id AND ev.user_id = obj.user_id
+		SET obj.rows_hash = ''
+		WHERE CAST(obj.user_id AS BINARY) = CAST(NEW.user_id AS BINARY)
+			AND ev.use_calendar_color = 1
+			AND UPPER(COALESCE(obj.body, '')) LIKE '%COLOR:%'
+			AND (CAST(ev.calendar_id AS BINARY) = CAST(NEW.id AS BINARY) OR (CAST(NEW.id AS BINARY) = CAST(CONCAT('cal:', NEW.user_id) AS BINARY) AND ev.calendar_id IS NULL));
+		INSERT INTO dav_changes (collection_id, object_key, change_type)
+		SELECT CONCAT('cal:', obj.user_id), obj.id, 'updated'
+		FROM dav_calendar_objects obj
+		JOIN calendar_events ev ON ev.id = obj.id AND ev.user_id = obj.user_id
+		WHERE CAST(obj.user_id AS BINARY) = CAST(NEW.user_id AS BINARY)
+			AND ev.use_calendar_color = 1
+			AND UPPER(COALESCE(obj.body, '')) LIKE '%COLOR:%'
+			AND (CAST(ev.calendar_id AS BINARY) = CAST(NEW.id AS BINARY) OR (CAST(NEW.id AS BINARY) = CAST(CONCAT('cal:', NEW.user_id) AS BINARY) AND ev.calendar_id IS NULL));
+	END IF;
+END;

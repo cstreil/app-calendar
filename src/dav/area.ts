@@ -3,16 +3,17 @@ import { getDb } from "@mailflare/plugin-sdk/host/db";
 import { listOwnAddresses } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
 import { validTimeZone } from "../system/lib/calendar/feed";
 import { calendarCollectionId, etagSeqs } from "@mailflare/plugin-sdk/host/lib/dav/changes";
-import { collectionPath, etagOf, memberResponse, type DavContext, type Member } from "@mailflare/plugin-sdk/host/lib/dav/collections";
+import { collectionPathFor, etagOf, memberResponse, type DavContext, type Member } from "@mailflare/plugin-sdk/host/lib/dav/collections";
+import { calendarVisibleColor } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { el, NS, streamMultistatus } from "@mailflare/plugin-sdk/host/lib/dav/common";
 import { children, invalidFilter, MAX_REPORT_RESULTS, respond, tooMany, unsupportedFilter } from "@mailflare/plugin-sdk/host/lib/dav/reports";
 import type { DavAreaAdapter } from "@mailflare/plugin-sdk/host/lib/dav/area";
 import type { DavElement } from "@mailflare/plugin-sdk/host/lib/dav/xml";
 import { escapeXml, type DavResponse } from "@mailflare/plugin-sdk/host/lib/dav/xml-writer";
-import { calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
-import { deleteCalendarResource, putCalendarResource } from "./calendar-write";
+import { calendarMultipleReady, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { deleteCalendarCollection, deleteCalendarResource, moveCalendarResource, putCalendarResource } from "./calendar-write";
 import { calendarTimezoneObject, renderCalendarObject, resourceUpdatedAt, type CalendarResource } from "./calendar-render";
-import { CALENDAR_CHUNK, countCalendar, endedBefore, hiddenCalendarNames, isDavMaster, listCalendar, liveCalendarNames, loadCalendarByNames, matchesUid, MAX_LISTED, MAX_QUERY_CANDIDATES, occursInRange, overlapsRange, pageCalendar, planCalendarChunks, releaseStored, withOverrides, withStored } from "./calendar-store";
+import { CALENDAR_CHUNK, countCalendar, endedBefore, hiddenCalendarNames, isDavMaster, listCalendar, liveCalendarNames, liveCalendarNamesByNames, loadCalendarByNames, matchesUid, MAX_LISTED, MAX_QUERY_CANDIDATES, occursInRange, overlapsRange, pageCalendar, planCalendarChunks, releaseStored, withOverrides, withStored } from "./calendar-store";
 
 /** CalDAV: the `calendars` area, as Calendar answers for it. Registered as `dav.areas` in this package's index.ts. */
 
@@ -62,6 +63,16 @@ function parseCalendarFilter(root: DavElement): CalendarQuery | null | "invalid"
 
 
 const ownAddressesCache = new WeakMap<object, Promise<string[]>>();
+const multipleReadyCache = new WeakMap<DavContext, Promise<boolean>>();
+
+/** Read the multiple-calendar schema readiness once per request, shared by count and pages. */
+function multipleReadyFor(ctx: DavContext): Promise<boolean> {
+	const cached = multipleReadyCache.get(ctx);
+	if (cached) return cached;
+	const pending = (async () => (await calendarSchemaReady(ctx.env)) && calendarMultipleReady(ctx.env))();
+	multipleReadyCache.set(ctx, pending);
+	return pending;
+}
 
 async function ownAddressesForUser(ctx: DavContext): Promise<string[]> {
 	const addresses = await listOwnAddresses(getDb(ctx.env), ctx.userId);
@@ -122,7 +133,7 @@ async function calendarQuery(ctx: DavContext, root: DavElement, wanted: DavEleme
 	const query = parseCalendarFilter(root);
 	if (query === "invalid") return invalidFilter(area);
 	if (!query) return unsupportedFilter(area);
-	const href = collectionPath(area, ctx.userId);
+	const href = collectionPathFor(area, ctx);
 	if (query.comp === "other") return streamMultistatus(respond(area, ctx, [], wanted), { href });
 	const range = query.range ? { start: new Date(query.range.start), end: new Date(query.range.end) } : null;
 	const ready = query.uid ? await calendarSchemaReady(ctx.env) : false;
@@ -134,7 +145,7 @@ async function calendarQuery(ctx: DavContext, root: DavElement, wanted: DavEleme
 	const endedNative: CalendarResource[] = [];
 	let truncated = false;
 	for (let after: string | undefined, scanned = 0; ; ) {
-		const page = await listCalendar(ctx.env, ctx.userId, MAX_QUERY_CANDIDATES, where, after, ctx.request);
+		const page = await listCalendar(ctx.env, ctx.userId, MAX_QUERY_CANDIDATES, where, after, ctx.request, ctx.calendar);
 		const cut = page.length > MAX_QUERY_CANDIDATES;
 		const taken = cut ? page.slice(0, MAX_QUERY_CANDIDATES) : page;
 		scanned += taken.length;
@@ -225,17 +236,21 @@ const adapter: DavAreaAdapter = {
 			{ ns: NS.caldav, name: "max-attendees-per-instance", value: () => el(NS.caldav, "max-attendees-per-instance", "100") },
 			{ ns: NS.caldav, name: "calendar-timezone", value: () => el(NS.caldav, "calendar-timezone", escapeXml(calendarTimezoneObject(validTimeZone(ctx.timeZone) ?? "UTC"))) },
 			{ ns: NS.caldav, name: "calendar-description", value: async () => el(NS.caldav, "calendar-description", escapeXml((await settings())?.description ?? "")) },
-			{ ns: NS.apple, name: "calendar-color", value: async () => el(NS.apple, "calendar-color", escapeXml((await settings())?.color ?? "")) },
+			{ ns: NS.apple, name: "calendar-color", value: async () => { const row = await settings(); return el(NS.apple, "calendar-color", escapeXml(row?.color ? calendarVisibleColor(row.color) : "")); } },
 			{ ns: NS.apple, name: "calendar-order", value: async () => el(NS.apple, "calendar-order", String((await settings())?.sortOrder ?? 0)) },
 		];
 	},
-	count: (ctx) => countCalendar(ctx.env, ctx.userId),
-	pages: (ctx) => pageCalendar(ctx.env, ctx.userId, calendarCollectionId(ctx.userId)),
+	async count(ctx) {
+		return countCalendar(ctx.env, ctx.userId, ctx.calendar, await multipleReadyFor(ctx));
+	},
+	async *pages(ctx) {
+		yield* pageCalendar(ctx.env, ctx.userId, calendarCollectionId(ctx.userId), ctx.calendar, await multipleReadyFor(ctx));
+	},
 	async load(ctx, name) {
 		return this.loadMeta(ctx, name);
 	},
 	async loadMeta(ctx, name) {
-		const [resource] = await loadCalendarByNames(ctx.env, ctx.userId, [name], false, ctx.request);
+		const [resource] = await loadCalendarByNames(ctx.env, ctx.userId, [name], false, ctx.request, undefined, ctx.calendar);
 		if (!resource) return null;
 		const ownAddresses = ownAddressesFor(ctx, [resource]);
 		await withStored(ctx.env, ctx.userId, [resource], ctx.timeZone, await ownAddresses);
@@ -243,16 +258,19 @@ const adapter: DavAreaAdapter = {
 	},
 	multigetSize: CALENDAR_CHUNK,
 	async *multiget(ctx, names, wanted, found) {
-		const resources = await loadCalendarByNames(ctx.env, ctx.userId, names, false, ctx.request);
+		const resources = await loadCalendarByNames(ctx.env, ctx.userId, names, false, ctx.request, undefined, ctx.calendar);
 		const seqs = await etagSeqs(ctx.env, calendarCollectionId(ctx.userId), resources.map((resource) => resource.id));
 		for (const resource of resources) found.add(resource.name);
 		yield* respondCalendar(ctx, resources, seqs, wanted);
 	},
 	query: calendarQuery,
-	liveNames: liveCalendarNames,
+	liveNames: (env, userId, keys, calendar) => liveCalendarNames(env, userId, keys, calendar),
+	liveNamed: liveCalendarNamesByNames,
 	hiddenNames: hiddenCalendarNames,
 	put: (ctx, name, request, own) => putCalendarResource(ctx, name, request, () => ownAddressesForUser(ctx), own.addresses),
 	remove: deleteCalendarResource,
+	move: moveCalendarResource,
+	removeCollection: deleteCalendarCollection,
 };
 
 export default adapter;

@@ -5,6 +5,7 @@ import { getEnv } from "@mailflare/plugin-sdk/host/lib/cloudflare";
 import { calendarEventColumns, calendarEventUid, calendarMultipleReady, calendarSchemaReady, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { authenticateApiKeyValue } from "@mailflare/plugin-sdk/host/lib/api/key-auth";
 import { calendarAccessError } from "@mailflare/plugin-sdk/host/lib/calendar/api-auth";
+import { listCalendars, resolveCalendar, type Calendar } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { buildCalendarFeed, type FeedOccurrenceOverride } from "../../../system/lib/calendar/feed";
 import { chunkIds } from "../../../system/lib/calendar/chunks";
 import { isOffCalendarResponse } from "@mailflare/plugin-sdk/host/lib/calendar/response-status";
@@ -28,6 +29,17 @@ async function getHandler(request: Request) {
 	const db = getDb(env);
 	const ready = await calendarSchemaReady(env);
 	const multipleReady = ready && await calendarMultipleReady(env);
+	const cal = url.searchParams.get("calendar");
+	let selected: Calendar | null = null;
+	let furtherCalendarIds: Set<string> | null = null;
+	if (cal) {
+		const resolved = await resolveCalendar(db, key.user.id, cal);
+		if (!resolved.ok) return new Response("Calendar not found", { status: 404, headers: { "Cache-Control": "no-store" } });
+		selected = resolved.calendar;
+		if (selected.isBase) {
+			furtherCalendarIds = new Set((await listCalendars(db, key.user.id)).filter((calendar) => !calendar.isBase).map((calendar) => calendar.id));
+		}
+	}
 	const rows = await db
 		.select({ event: calendarEventColumns(ready, multipleReady), objectUid: davCalendarObjects.uid })
 		.from(calendarEvents)
@@ -37,6 +49,12 @@ async function getHandler(request: Request) {
 	// Invitations still waiting for an answer, and declined or cancelled events, are not on the calendar, so other apps do not see them.
 	const visible = rows
 		.filter(({ event }) => !isOffCalendarResponse((event as { responseStatus?: string | null }).responseStatus))
+		.filter(({ event }) => {
+			if (!selected) return true;
+			const calendarId = "calendarId" in event && typeof event.calendarId === "string" ? event.calendarId : null;
+			if (selected.isBase) return !calendarId || !furtherCalendarIds?.has(calendarId);
+			return calendarId === selected.id;
+		})
 		.map(({ event, objectUid }) => {
 			const row = event as typeof calendarEvents.$inferSelect;
 			return { ...row, repeat: row.repeat, uid: calendarEventUid(row, objectUid) };
@@ -68,7 +86,7 @@ async function getHandler(request: Request) {
 			overrides.set(row.davObjectId, list);
 		}
 	}
-	const body = buildCalendarFeed(visible, { name: "Mailflare" }, overrides);
+	const body = buildCalendarFeed(visible, { name: selected?.name ?? "Mailflare" }, overrides);
 	return new Response(body, { headers: { "Content-Type": "text/calendar; charset=utf-8", "Content-Disposition": 'inline; filename="mailflare.ics"', "Cache-Control": "private, max-age=300", "X-Robots-Tag": "noindex" } });
 }
 

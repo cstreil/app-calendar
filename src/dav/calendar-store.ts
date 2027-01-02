@@ -5,10 +5,11 @@ import { isMissingTableError } from "@mailflare/plugin-sdk/host/lib/database-err
 import { parseExcludedOccurrences } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
 import { OFF_CALENDAR_RESPONSES } from "@mailflare/plugin-sdk/host/lib/calendar/response-status";
 import { expandEvent, rruleEndedBefore } from "@mailflare/plugin-sdk/host/lib/calendar/rrule";
-import { etagFromSeq, newestSeqOf } from "@mailflare/plugin-sdk/host/lib/dav/changes";
+import { etagFromSeq, newestSeqOf, calendarCollectionId } from "@mailflare/plugin-sdk/host/lib/dav/changes";
 import type { ListedRow } from "@mailflare/plugin-sdk/host/lib/dav/common";
 import { LIST_PAGE, MAX_LISTED } from "@mailflare/plugin-sdk/host/lib/dav/common";
 export { LIST_PAGE, MAX_LISTED };
+import { calendarMembershipCondition, type Calendar } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { inviteEventId } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
 import { calendarEventColumns, calendarEventUid, calendarMultipleReady, calendarSchemaReady, ensureCalendarUidsForUser } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { decideCalendarBody } from "./calendar-merge";
@@ -28,6 +29,29 @@ const OVERRIDE_CHUNK = 90;
 
 const visible = or(isNull(calendarEvents.responseStatus), notInArray(calendarEvents.responseStatus, [...OFF_CALENDAR_RESPONSES]));
 const isMaster = or(isNull(calendarEvents.davObjectId), eq(calendarEvents.davObjectId, calendarEvents.id));
+
+/** The calendar a DAV request addresses; a request without one acts on the base calendar. */
+export function davCalendar(userId: string, calendar?: Calendar): Calendar {
+	if (calendar) return calendar;
+	return {
+		id: calendarCollectionId(userId),
+		slug: "default",
+		jmapId: `cal-${userId}`,
+		name: "Mailflare",
+		description: null,
+		color: "#2563eb",
+		sortOrder: 0,
+		isVisible: true,
+		inAvailability: true,
+		isDefault: true,
+		isBase: true,
+	};
+}
+
+/** Membership condition for the addressed calendar once the multiple-calendar schema exists; before it every event is the base calendar's. */
+function calendarFilter(userId: string, calendar: Calendar | undefined, multipleReady: boolean) {
+	return multipleReady && calendar ? calendarMembershipCondition(userId, calendar) : undefined;
+}
 
 /** The existing schema probe doubles as the first-use UID backfill trigger, adding no extra query on the old schema. */
 async function readyFor(env: Env, userId: string, token?: object): Promise<boolean> {
@@ -208,14 +232,14 @@ export function releaseStored(resources: CalendarResource[]): void {
  * The visible resources behind a set of href names, in one query per chunk (`bodies` false: without the stored bodies, which the caller loads with `withStored` in planned chunks). A name only matches the resource that
  * is served under exactly that name: `<id>.ics` for a native event, the stored name for a DAV-created one.
  */
-export async function loadCalendarByNames(env: Env, userId: string, names: string[], bodies = true, token?: object, userZone?: string | null): Promise<CalendarResource[]> {
+export async function loadCalendarByNames(env: Env, userId: string, names: string[], bodies = true, token?: object, userZone?: string | null, calendar?: Calendar): Promise<CalendarResource[]> {
 	if (!names.length) return [];
 	const wanted = new Set(names);
 	const callToken = token ?? {};
 	const ready = await readyFor(env, userId, callToken);
 	const multipleReady = ready && await calendarMultipleReady(env);
 	const rows = await joined(env, ready, multipleReady)
-		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, or(inArray(calendarEvents.id, names.map((name) => name.replace(/\.ics$/, ""))), inArray(davCalendarObjects.name, names))))
+		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, calendarFilter(userId, calendar, multipleReady), or(inArray(calendarEvents.id, names.map((name) => name.replace(/\.ics$/, ""))), inArray(davCalendarObjects.name, names))))
 		.orderBy(asc(calendarEvents.id));
 	const resources = await withOverrides(env, userId, rows.map((row) => toResource(row as unknown as Joined)).filter((resource) => wanted.has(resource.name)), callToken);
 	return bodies ? withStored(env, userId, resources, userZone) : resources;
@@ -225,10 +249,10 @@ export async function loadCalendarByNames(env: Env, userId: string, names: strin
  * The resource served under a name whether or not it is visible: a PUT onto the name of a hidden (cancelled, declined)
  * resource replaces it, and DELETE removes it. Without the stored body and overrides: a write replaces both.
  */
-export async function findCalendarByName(env: Env, userId: string, name: string, token?: object): Promise<CalendarResource | undefined> {
+export async function findCalendarByName(env: Env, userId: string, name: string, token?: object, calendar?: Calendar): Promise<CalendarResource | undefined> {
 	const ready = await readyFor(env, userId, token);
 	const multipleReady = ready && await calendarMultipleReady(env);
-	const rows = await joined(env, ready, multipleReady).where(and(eq(calendarEvents.userId, userId), isMaster, or(eq(davCalendarObjects.name, name), eq(calendarEvents.id, name.replace(/\.ics$/, "")))));
+	const rows = await joined(env, ready, multipleReady).where(and(eq(calendarEvents.userId, userId), isMaster, calendarFilter(userId, calendar, multipleReady), or(eq(davCalendarObjects.name, name), eq(calendarEvents.id, name.replace(/\.ics$/, "")))));
 	return rows.map((row) => toResource(row as unknown as Joined)).find((resource) => resource.name === name);
 }
 
@@ -246,11 +270,11 @@ export async function findUidConflict(env: Env, userId: string, uid: string, exc
 }
 
 /** Visible resources in id order after `after`, one more than `limit` so the caller can tell it was cut. Without overrides: `withOverrides` adds them to the rows that need them. */
-export async function listCalendar(env: Env, userId: string, limit: number, where?: ReturnType<typeof and>, after?: string, token?: object): Promise<CalendarResource[]> {
+export async function listCalendar(env: Env, userId: string, limit: number, where?: ReturnType<typeof and>, after?: string, token?: object, calendar?: Calendar): Promise<CalendarResource[]> {
 	const ready = await readyFor(env, userId, token);
 	const multipleReady = ready && await calendarMultipleReady(env);
 	const rows = await joined(env, ready, multipleReady)
-		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, where, after === undefined ? undefined : gt(calendarEvents.id, after)))
+		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, calendarFilter(userId, calendar, multipleReady), where, after === undefined ? undefined : gt(calendarEvents.id, after)))
 		.orderBy(asc(calendarEvents.id))
 		.limit(limit + 1);
 	return rows.map((row) => toResource(row as unknown as Joined));
@@ -278,7 +302,7 @@ export const matchesUid = (uid: string, ready = false) =>
 	or(
 		eq(davCalendarObjects.uid, uid),
 		ready ? eq(calendarEvents.uid, uid) : undefined,
-		eq(calendarEvents.id, uid.endsWith("@mailflare") ? uid.slice(0, -"@mailflare".length) : "\u0000"),
+		uid.endsWith("@mailflare") ? eq(calendarEvents.id, uid.slice(0, -"@mailflare".length)) : undefined,
 	);
 
 /** Whether a resource has an occurrence overlapping [start, end). `exhausted` when the expansion budget ended before an answer. */
@@ -297,18 +321,48 @@ export function occursInRange(resource: CalendarResource, start: Date, end: Date
 	return { match: false, exhausted };
 }
 
-/** Name and update time of the visible resources among some event ids (the master rows), for sync-collection. */
-export async function liveCalendarNames(env: Env, userId: string, ids: string[]): Promise<Map<string, { name: string; updatedAt: Date }>> {
+/** Name and update time of the visible resources among some event ids (the master rows) in the addressed calendar, for sync-collection. */
+export async function liveCalendarNames(env: Env, userId: string, ids: string[], calendar?: Calendar): Promise<Map<string, { name: string; updatedAt: Date }>> {
 	const live = new Map<string, { name: string; updatedAt: Date }>();
+	if (!ids.length) return live;
+	const ready = await calendarSchemaReady(env);
+	const multipleReady = ready && await calendarMultipleReady(env);
 	for (let i = 0; i < ids.length; i += 90) {
 		const rows = await getDb(env)
 			.select({ id: calendarEvents.id, name: davCalendarObjects.name, updatedAt: calendarEvents.updatedAt })
 			.from(calendarEvents)
 			.leftJoin(davCalendarObjects, eq(davCalendarObjects.id, calendarEvents.id))
-			.where(and(eq(calendarEvents.userId, userId), isMaster, visible, inArray(calendarEvents.id, ids.slice(i, i + 90))));
+			.where(and(eq(calendarEvents.userId, userId), isMaster, visible, calendarFilter(userId, calendar, multipleReady), inArray(calendarEvents.id, ids.slice(i, i + 90))));
 		for (const row of rows) live.set(row.id, { name: row.name ?? nativeResourceName(row.id), updatedAt: row.updatedAt });
 	}
 	return live;
+}
+
+/** The names among `names` that are currently visible resources of the addressed calendar. */
+export async function liveCalendarNamesByNames(env: Env, userId: string, calendar: Calendar | undefined, names: string[]): Promise<Set<string>> {
+	const found = new Set<string>();
+	if (!names.length) return found;
+	const wanted = new Set(names);
+	const ready = await readyFor(env, userId);
+	const multipleReady = ready && await calendarMultipleReady(env);
+	const byId = names.map((name) => name.replace(/\.ics$/, "")).filter(Boolean);
+	for (let offset = 0; offset < names.length; offset += 40) {
+		const nameChunk = names.slice(offset, offset + 40);
+		const idChunk = byId.slice(offset, offset + 40);
+		const rows = await getDb(env)
+			.select({ id: calendarEvents.id, name: davCalendarObjects.name })
+			.from(calendarEvents)
+			.leftJoin(davCalendarObjects, eq(davCalendarObjects.id, calendarEvents.id))
+			.where(and(
+				eq(calendarEvents.userId, userId), isMaster, visible, calendarFilter(userId, calendar, multipleReady),
+				or(inArray(davCalendarObjects.name, nameChunk), inArray(calendarEvents.id, idChunk)),
+			));
+		for (const row of rows) {
+			const name = row.name ?? nativeResourceName(row.id);
+			if (wanted.has(name)) found.add(name);
+		}
+	}
+	return found;
 }
 
 /** Names of masters that exist but are not served (needs-action, declined, cancelled), so sync can still report them gone by name. */
@@ -325,26 +379,28 @@ export async function hiddenCalendarNames(env: Env, userId: string, ids: string[
 	return names;
 }
 
-const listing = (env: Env, userId: string, cid: string, after: string) =>
+const listing = (env: Env, userId: string, cid: string, after: string, calendar: Calendar | undefined, multipleReady: boolean) =>
 	getDb(env)
 		.select({ id: calendarEvents.id, name: davCalendarObjects.name, updatedAt: calendarEvents.updatedAt, seq: newestSeqOf(cid, calendarEvents.id) })
 		.from(calendarEvents)
 		.leftJoin(davCalendarObjects, eq(davCalendarObjects.id, calendarEvents.id))
-		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, gt(calendarEvents.id, after)))
+		.where(and(eq(calendarEvents.userId, userId), isMaster, visible, calendarFilter(userId, calendar, multipleReady), gt(calendarEvents.id, after)))
 		.orderBy(asc(calendarEvents.id))
 		.limit(LIST_PAGE);
 
-/** How many visible resources the calendar has. */
-export async function countCalendar(env: Env, userId: string): Promise<number> {
-	const [row] = await getDb(env).select({ count: sql<number>`count(*)` }).from(calendarEvents).where(and(eq(calendarEvents.userId, userId), isMaster, visible));
+/** How many visible resources the addressed calendar has. */
+export async function countCalendar(env: Env, userId: string, calendar?: Calendar, multipleReadyHint?: boolean): Promise<number> {
+	const multipleReady = multipleReadyHint ?? (await calendarSchemaReady(env) && await calendarMultipleReady(env));
+	const [row] = await getDb(env).select({ count: sql<number>`count(*)` }).from(calendarEvents).where(and(eq(calendarEvents.userId, userId), isMaster, visible, calendarFilter(userId, calendar, multipleReady)));
 	return Number(row?.count ?? 0);
 }
 
-/** Every visible resource's name and ETag, in pages of LIST_PAGE by id (keyset): one statement a page, for PROPFIND depth 1 and the first sync. Stops at MAX_LISTED. */
-export async function* pageCalendar(env: Env, userId: string, cid: string): AsyncGenerator<ListedRow[]> {
+/** Every visible resource's name and ETag in the addressed calendar, in pages of LIST_PAGE by id (keyset): one statement a page, for PROPFIND depth 1 and the first sync. Stops at MAX_LISTED. */
+export async function* pageCalendar(env: Env, userId: string, cid: string, calendar?: Calendar, multipleReadyHint?: boolean): AsyncGenerator<ListedRow[]> {
+	const multipleReady = multipleReadyHint ?? (await calendarSchemaReady(env) && await calendarMultipleReady(env));
 	let after = "";
 	for (let listed = 0; listed < MAX_LISTED; ) {
-		const rows = await listing(env, userId, cid, after);
+		const rows = await listing(env, userId, cid, after, calendar, multipleReady);
 		if (!rows.length) return;
 		yield rows.map((row) => ({ name: row.name ?? nativeResourceName(row.id), etag: etagFromSeq(row.seq, row.updatedAt), updatedAt: row.updatedAt }));
 		if (rows.length < LIST_PAGE) return;

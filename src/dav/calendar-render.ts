@@ -1,8 +1,8 @@
 import type { calendarEvents } from "@mailflare/plugin-sdk/host/db/schema";
 import { buildVevent, eventZone, type FeedEvent } from "../system/lib/calendar/feed";
-import { formatIcsUtc, joinIcsLines } from "@mailflare/plugin-sdk/host/lib/calendar/ics";
+import { escapeIcsText, formatIcsUtc, joinIcsLines } from "@mailflare/plugin-sdk/host/lib/calendar/ics";
 import { buildVtimezone } from "../system/lib/calendar/vtimezone";
-import { feedRow } from "./calendar-merge";
+import { eventColor, feedRow } from "./calendar-merge";
 
 export type EventRow = typeof calendarEvents.$inferSelect;
 
@@ -40,8 +40,8 @@ export function renderCalendarObject(resource: CalendarResource, userZone?: stri
 	if (resource.stored?.body !== undefined) return resource.stored.body;
 	const { master, overrides, uid } = resource;
 	const overridden = new Set(overrides.flatMap((row) => (row.recurrenceId ? [row.recurrenceId.getTime()] : [])));
-	const parts: { event: FeedEvent; recurrenceId?: Date }[] = [{ event: feedRow(master, overridden) }];
-	for (const row of overrides) if (row.recurrenceId) parts.push({ event: feedRow(row), recurrenceId: row.recurrenceId });
+	const parts: { event: FeedEvent; recurrenceId?: Date; color: string | null }[] = [{ event: feedRow(master, overridden), color: eventColor(master) }];
+	for (const row of overrides) if (row.recurrenceId) parts.push({ event: feedRow(row), recurrenceId: row.recurrenceId, color: eventColor(row) });
 
 	const zones = new Map<string, number>();
 	for (const { event, recurrenceId } of parts) {
@@ -51,7 +51,11 @@ export function renderCalendarObject(resource: CalendarResource, userZone?: stri
 	}
 	const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Mailflare//Calendar//EN", "CALSCALE:GREGORIAN"];
 	for (const [zone, year] of zones) lines.push(...buildVtimezone(zone, year));
-	for (const { event, recurrenceId } of parts) lines.push(...buildVevent(event, { stamp: formatIcsUtc(event.updatedAt ?? master.updatedAt), recurrenceId, uid, fallbackZone: userZone, alarm: true }));
+	for (const { event, recurrenceId, color } of parts) {
+		const eventLines = buildVevent(event, { stamp: formatIcsUtc(event.updatedAt ?? master.updatedAt), recurrenceId, uid, fallbackZone: userZone, alarm: true });
+		if (color) eventLines.splice(eventLines.length - 1, 0, `COLOR:${escapeIcsText(color)}`);
+		lines.push(...eventLines);
+	}
 	lines.push("END:VCALENDAR");
 	return joinIcsLines(lines);
 }

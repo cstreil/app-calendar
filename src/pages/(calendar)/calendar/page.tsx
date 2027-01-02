@@ -7,27 +7,29 @@ import type { DragEvent, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import toast from "react-hot-toast";
 import { AppToaster } from "@mailflare/plugin-sdk/host/components/app-toaster";
-import { AlignLeft, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, MapPin, Palette, Bell, Plus, Trash2, UsersRound, X } from "@mailflare/plugin-sdk/host/components/icons";
+import { AlignLeft, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, MapPin, Palette, Bell, Plus, Trash2, UsersRound, X } from "@mailflare/plugin-sdk/host/components/icons";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Button, Checkbox, Input, Radio, Select, Textarea } from "@mailflare/plugin-sdk/host/design-system";
 import { RouteLoadingBarPortal } from "@mailflare/plugin-sdk/host/components/route-loading-bar-portal";
 import { authFetch } from "@mailflare/plugin-sdk/host/lib/auth/client";
 import { formatUserDate, getUserTimeZone, parseUserDateTimeLocal } from "@mailflare/plugin-sdk/host/lib/time/utils";
-import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { REMINDER_MINUTE_OPTIONS } from "@mailflare/plugin-sdk/host/lib/calendar/reminder-utils";
 import { DEFAULT_REPEAT_DAYS, parseCalendarRepeatDays } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
 import { sameZonedDay } from "../../../system/lib/calendar/repeat-fields";
 import { displayStoredAttendee, displayStoredAttendees, readStoredAttendees, storedAttendeesForSave } from "../../../system/lib/calendar/stored-attendees";
-import { DEFAULT_FOLDER_COLOR, FOLDER_COLOR_OPTIONS } from "@mailflare/plugin-sdk/host/lib/folders/colors";
+import { DEFAULT_FOLDER_COLOR } from "@mailflare/plugin-sdk/host/lib/folders/colors";
 import type { TranslationKey } from "@mailflare/plugin-sdk/host/lib/i18n/types";
 import type { CalendarRepeat } from "@mailflare/plugin-sdk/host/lib/calendar/types";
 import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-provider";
-import { folderColorKeys } from "@mailflare/plugin-sdk/host/lib/folders/color-keys";
 import { useSelectedMailbox } from "@mailflare/plugin-sdk/host/components/mailbox-provider";
 import { useMailboxSenderOptions } from "@mailflare/plugin-sdk/host/components/use-mailbox-sender-options";
 import { useVisibleApps } from "@mailflare/plugin-sdk/host/plugins/use-visible-apps";
 import { useSidebar } from "@mailflare/plugin-sdk/host/components/sidebar-state";
 import { UpcomingSidebar } from "../upcoming-sidebar";
+import { useCalendarWorkspace } from "../calendar-workspace";
+import { CalendarList } from "./calendar-list";
+import { ColorSwatches } from "./color-swatches";
+import { calendarChoicePayload, eventBlockPresentation, eventCalendar, eventDisplayColor, eventKnownCalendarId, opaqueColor, visibleEvents } from "./event-color";
 import { DayEvents } from "./day-events";
 import { MonthGrid } from "./month-grid";
 import { CalendarSubscribeDialog } from "./subscribe-dialog";
@@ -37,9 +39,9 @@ import { newVideoRequestId, useVideoCallsReady, VideoCallToggle } from "./video-
 import type { CalendarEvent, CalendarView, EventDragPreview, EventResizeEdge, EventResizeSession } from "./types";
 import {
   addDays, addMonths, calendarAnchorDay, CALENDAR_END_HOUR, CALENDAR_HOUR_HEIGHT, CALENDAR_START_HOUR,
-  currentTimePosition, isPendingInvite, dateKey, defaultCalendarStart, dropStartForPosition, EVENT_COLOR_CLASSES, eventEndAfterMinutes, eventPosition, expandCalendarEvents,
+  currentTimePosition, isPendingInvite, dateKey, defaultCalendarStart, dropStartForPosition, eventEndAfterMinutes, eventPosition, expandCalendarEvents,
   formatEventRange, formatHour, formatLocalDateTime, toCalendarOverrides,
-  monthGridDates, PAST_EVENT_COLOR_CLASSES, rescheduleCalendarOccurrence, resizeEventTimes, startOfDay, startOfMonth, startOfWeek, WEEKDAY_OPTIONS,
+  monthGridDates, rescheduleCalendarOccurrence, resizeEventTimes, startOfDay, startOfMonth, startOfWeek, WEEKDAY_OPTIONS,
   type CalendarOccurrenceOverride, type CalendarOccurrenceResponse, type CalendarOverridesInput,
 } from "./utils";
 import clsx from "clsx";
@@ -54,8 +56,14 @@ const getServerHeaderSlot = () => null;
 
 export default function CalendarPage() {
   const { t } = useLanguage();
+  const workspace = useCalendarWorkspace();
+  const calendars = workspace.calendars;
+  const eventsRevision = workspace.eventsRevision;
+  const refreshCalendars = workspace.refreshCalendars;
+  const canManageCalendars = workspace.canManage;
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [eventsVersion, setEventsVersion] = useState(0);
+  const totalEventsVersion = eventsVersion + eventsRevision;
   const [currentTime, setCurrentTime] = useState(() => Date.now());
   const [visibleDate, setVisibleDate] = useState(() => new Date());
   // Only a choice made in the view switcher is remembered; jumping into a day from the month grid is not.
@@ -90,6 +98,9 @@ export default function CalendarPage() {
   const resizeSession = useRef<EventResizeSession | null>(null);
   const [title, setTitle] = useState("");
   const [color, setColor] = useState<string>(DEFAULT_FOLDER_COLOR);
+  const [useCalendarColor, setUseCalendarColor] = useState(true);
+  // Only a picker change is remembered; null means the event keeps its calendar (or follows the server default).
+  const [calendarChoice, setCalendarChoice] = useState<string | null>(null);
   const [repeat, setRepeat] = useState<CalendarRepeat>("none");
   const [repeatDays, setRepeatDays] = useState<number[]>(DEFAULT_REPEAT_DAYS);
   const [repeatInterval, setRepeatInterval] = useState(1);
@@ -217,6 +228,15 @@ export default function CalendarPage() {
   }
   const router = useRouter();
   const eventFromUrl = useSearchParams().get("event");
+  const defaultCalendarId = calendars?.find((calendar) => calendar.isDefault)?.id ?? calendars?.find((calendar) => calendar.isBase)?.id ?? calendars?.[0]?.id ?? "";
+  const editingCalendarId = editing ? eventKnownCalendarId(editing, calendars) : null;
+  const selectedCalendarId = calendarChoice !== null ? calendarChoice : editing ? editingCalendarId ?? "" : defaultCalendarId;
+  const selectedCalendar = calendars?.find((calendar) => calendar.id === selectedCalendarId);
+  const multipleCalendars = (calendars?.length ?? 0) > 1;
+  const showCalendarList = canManageCalendars || multipleCalendars;
+  const editingCalendar = editing ? eventCalendar(editing, calendars) : null;
+  const editingHiddenCalendar = !!editing && !!editingCalendar && editingCalendar.isVisible === false;
+  const shownEvents = useMemo(() => visibleEvents(events, calendars), [events, calendars]);
   const { selectedMailbox, mailboxes } = useSelectedMailbox();
   const senderMailboxes = useMailboxSenderOptions(mailboxes, mailboxes.length > 0);
   const ownAddresses = useMemo(() => {
@@ -260,6 +280,9 @@ export default function CalendarPage() {
   const previewPosition = useMemo(() => dragPreview && previewEvent
     ? eventPosition(previewEvent, dragPreview.day)
     : null, [dragPreview, previewEvent]);
+  const previewPresentation = previewEvent
+    ? eventBlockPresentation(eventDisplayColor(previewEvent, calendars), new Date(previewEvent.endsAt).getTime() <= currentTime)
+    : null;
 
   useEffect(() => {
     const interval = window.setInterval(() => setCurrentTime(Date.now()), 60_000);
@@ -284,9 +307,9 @@ export default function CalendarPage() {
   }, [monthPickerOpen]);
 
   // Every refetch shows the loading bar until it settles.
-  const [loadingFor, setLoadingFor] = useState({ today, visibleDate, view, eventsVersion, t });
-  if (loadingFor.today !== today || loadingFor.visibleDate !== visibleDate || loadingFor.view !== view || loadingFor.eventsVersion !== eventsVersion || loadingFor.t !== t) {
-    setLoadingFor({ today, visibleDate, view, eventsVersion, t });
+  const [loadingFor, setLoadingFor] = useState({ today, visibleDate, view, eventsVersion: totalEventsVersion, t });
+  if (loadingFor.today !== today || loadingFor.visibleDate !== visibleDate || loadingFor.view !== view || loadingFor.eventsVersion !== totalEventsVersion || loadingFor.t !== t) {
+    setLoadingFor({ today, visibleDate, view, eventsVersion: totalEventsVersion, t });
     setLoading(view !== "agenda");
   }
 
@@ -304,7 +327,7 @@ export default function CalendarPage() {
       })
       .catch(() => undefined);
     return () => { active = false; };
-  }, [eventsVersion, t, outboxRefreshKey]);
+  }, [totalEventsVersion, t, outboxRefreshKey]);
 
   useEffect(() => {
     // The agenda loads its own 28-day steps around today; the other views ask for their visible range.
@@ -328,13 +351,18 @@ export default function CalendarPage() {
       .catch(() => { if (active) toast.error(t("calendar.loadFailed")); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [today, visibleDate, weekStart, view, eventsVersion, t]);
+  }, [today, visibleDate, weekStart, view, totalEventsVersion, t]);
+
+  useEffect(() => {
+    void refreshCalendars().catch(() => undefined);
+  }, [eventsVersion, eventsRevision, refreshCalendars]);
 
   useEffect(() => {
     // In the agenda the list opens linked events from its own loaded data.
     if (view === "agenda") return;
     if (!eventFromUrl) { openedEventFromUrl.current = null; return; }
     if (openedEventFromUrl.current === eventFromUrl) return;
+    // Look in all loaded events: a link to an event in a hidden calendar opens it anyway.
     const event = events.find((item) => item.id === eventFromUrl);
     if (!event) return;
     openedEventFromUrl.current = eventFromUrl;
@@ -348,6 +376,8 @@ export default function CalendarPage() {
     setEditing(null);
     setTitle("");
     setColor(DEFAULT_FOLDER_COLOR);
+    setUseCalendarColor(true);
+    setCalendarChoice(null);
     setRepeat("none");
     setRepeatDays(DEFAULT_REPEAT_DAYS);
     setRepeatInterval(1);
@@ -490,6 +520,10 @@ export default function CalendarPage() {
           timeZone: getUserTimeZone(),
           description,
           location,
+          ...(calendarChoicePayload(editing ? editingCalendarId : null, calendarChoice) !== undefined
+            ? { calendarId: calendarChoicePayload(editing ? editingCalendarId : null, calendarChoice) }
+            : {}),
+          useCalendarColor,
           mailboxId: selectedMailbox?.id,
           from: selectedMailbox?.senderAddresses?.[0] ??
             (selectedMailbox ? `${selectedMailbox.localPart}@${selectedMailbox.hostname}` : ""),
@@ -561,7 +595,10 @@ export default function CalendarPage() {
     if (isPendingInvite(event)) { setPendingInvite(event); return; }
     setEditing(event);
     setTitle(event.title);
-    setColor(normalizeCalendarColor(event.color));
+    // Keep the stored colour raw: a phone-set hex must survive every web edit and drag.
+    setColor(event.color ?? DEFAULT_FOLDER_COLOR);
+    setUseCalendarColor(event.useCalendarColor === true);
+    setCalendarChoice(null);
     setRepeat(event.repeat);
     setReminderMinutes(event.reminderMinutes ?? null);
     setRepeatDays(event.repeat === "weekdays" ? parseCalendarRepeatDays(event.repeatDays) : DEFAULT_REPEAT_DAYS);
@@ -633,6 +670,7 @@ export default function CalendarPage() {
           location: event.location,
           attendees: readStoredAttendees(event.attendees),
           color: event.color,
+          useCalendarColor: event.useCalendarColor !== false,
           repeat: event.repeat,
           repeatDays: parseCalendarRepeatDays(event.repeatDays),
           repeatInterval: event.repeatInterval ?? 1,
@@ -816,7 +854,12 @@ export default function CalendarPage() {
         </div>,
         headerTarget,
       )}
-      {view !== "agenda" && <UpcomingSidebar events={events} onSelect={editEvent} />}
+      {view === "agenda" && !minimal && showCalendarList && (
+        <aside className="relative w-full max-h-[36vh] shrink-0 rounded-t-3xl bg-surface lg:h-full lg:max-h-none lg:w-[var(--sidebar-width)]" aria-label={t("calendar.calendars")}>
+          <div className="h-full overflow-y-auto overscroll-contain rounded-t-3xl px-5 py-5"><CalendarList /></div>
+        </aside>
+      )}
+      {view !== "agenda" && <UpcomingSidebar events={shownEvents} onSelect={editEvent} />}
 
       <section aria-busy={loading} className="min-h-0 min-w-0 flex-1 rounded-t-3xl bg-white flex flex-col overflow-hidden">
         {cancelledGroups.length > 0 && <div className="space-y-1 border-b border-neutral-100 bg-white px-4 py-2 text-xs text-neutral-600">
@@ -843,14 +886,15 @@ export default function CalendarPage() {
         </div>}
         <div className={clsx("min-h-0 min-w-0 flex-1", view === "agenda" ? "overflow-hidden" : "overflow-auto overscroll-contain")}>
           {view === "month" ? (
-            <MonthGrid month={visibleDate} today={today} events={events} currentTime={currentTime}
+            <MonthGrid month={visibleDate} today={today} events={shownEvents} calendars={calendars} currentTime={currentTime}
               onSelectDay={(day) => openNewEvent(day)} onOpenDay={(day) => { setVisibleDate(day); setView("day"); }} onEdit={onEditEvent} />
           ) : view === "agenda" ? (
             <AgendaView
               ref={agendaRef}
               today={today}
               currentTime={currentTime}
-              eventsVersion={eventsVersion}
+              eventsVersion={totalEventsVersion}
+              calendars={calendars}
               ownAddresses={ownAddresses}
               eventFromUrl={eventFromUrl}
               onEventOpened={() => router.replace("/calendar")}
@@ -899,12 +943,12 @@ export default function CalendarPage() {
                 }}
                 style={{ backgroundImage: "linear-gradient(to bottom, transparent calc(100% - 1px), var(--color-neutral-100) calc(100% - 1px))", backgroundSize: `100% ${CALENDAR_HOUR_HEIGHT}px` }}>
                 <button type="button" aria-label={t("calendar.addEventOn", { date: formatUserDate(day, { dateStyle: "short" }) })} onClick={(event) => openNewEvent(day, dropStartForPosition(day, event.nativeEvent.offsetY))} className="absolute inset-0 z-0 cursor-crosshair" />
-                <DayEvents day={day} events={events} currentTime={currentTime} busy={busy} activeEventId={activeEventId}
+                <DayEvents day={day} events={shownEvents} calendars={calendars} currentTime={currentTime} busy={busy} activeEventId={activeEventId}
                   onEdit={onEditEvent} onDragStart={onEventDragStart} onDragEnd={onEventDragEnd}
                   onResizeStart={onResizeStart} onResizeMove={onResizeMove} onResizeEnd={onResizeEnd} onResizeCancel={onResizeCancel} />
                 {dragPreview && previewEvent && previewPosition && dateKey(dragPreview.day) === dateKey(day) && (
-                  <div className={`pointer-events-none absolute left-1 right-1 z-20 rounded-lg border-2 border-dashed border-white ${new Date(previewEvent.endsAt).getTime() <= currentTime ? PAST_EVENT_COLOR_CLASSES[normalizeCalendarColor(previewEvent.color)] : EVENT_COLOR_CLASSES[normalizeCalendarColor(previewEvent.color)]}`}
-                    style={{ top: previewPosition.top, height: previewPosition.height }}>
+                  <div className={`pointer-events-none absolute left-1 right-1 z-20 rounded-lg border-2 border-dashed border-white ${previewPresentation?.className ?? ""}`}
+                    style={{ top: previewPosition.top, height: previewPosition.height, ...previewPresentation?.style }}>
                     <span className="absolute left-1 top-0 z-10 whitespace-nowrap rounded bg-neutral-900 px-1.5 py-0.5 text-[10px] font-medium text-white">
                       {formatEventRange(previewEvent)}
                     </span>
@@ -925,7 +969,7 @@ export default function CalendarPage() {
         </div>
       </section>
 
-      <CalendarSubscribeDialog open={subscribeOpen} onOpenChange={setSubscribeOpen} />
+      <CalendarSubscribeDialog open={subscribeOpen} onOpenChange={setSubscribeOpen} calendars={calendars ?? []} />
       <InviteResponseDialog event={pendingInvite} onClose={() => setPendingInvite(null)} onAnswered={() => setEventsVersion((version) => version + 1)} />
 
       {adding && createPortal(
@@ -942,6 +986,11 @@ export default function CalendarPage() {
                 className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1 text-2xl font-medium text-neutral-900 outline-none placeholder:text-neutral-500 hover:bg-white/60 focus:border-blue-600 focus:bg-white" />
               <button type="button" aria-label={t("calendar.closeEditor")} disabled={pendingAction === "save"} onClick={() => setClosingEventEditor(true)} className="shrink-0 rounded-full p-1 text-neutral-600 hover:bg-neutral-200 disabled:opacity-50"><X className="h-5 w-5" /></button>
             </div>
+            {editingHiddenCalendar && (
+              <p role="note" className="mt-3 rounded-lg border border-line bg-surface-muted px-3 py-2 text-xs text-fg-body">
+                {t("calendar.hiddenCalendarHint")}
+              </p>
+            )}
             <div className="mt-4 space-y-2">
               <div className="grid grid-cols-[24px_minmax(0,1fr)] items-start gap-3">
                 <Clock3 aria-hidden="true" className="mt-2 h-5 w-5 text-neutral-600" />
@@ -1000,6 +1049,15 @@ export default function CalendarPage() {
                   </div>
                 </div>
               </div>
+              {multipleCalendars && (
+                <div className="grid grid-cols-[24px_minmax(0,1fr)] items-center gap-3">
+                  <CalendarDays aria-hidden="true" className="h-5 w-5 text-fg-secondary" />
+                  <Select value={selectedCalendarId} onChange={(event) => setCalendarChoice(event.target.value)} aria-label={t("calendar.eventCalendar")} containerClassName="contents" className={`${eventFieldClass} border text-sm`}>
+                    {selectedCalendarId === "" && <option value="" disabled>{t("calendar.errors.notFound")}</option>}
+                    {calendars?.map((calendar) => <option key={calendar.id} value={calendar.id}>{calendar.name}</option>)}
+                  </Select>
+                </div>
+              )}
               <div className="grid grid-cols-[24px_minmax(0,1fr)] items-start gap-3">
                 <Bell aria-hidden="true" className="mt-2 h-5 w-5 text-neutral-600" />
                 <div className="relative min-w-0">
@@ -1056,13 +1114,25 @@ export default function CalendarPage() {
                 <Textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder={t("calendar.addDescription")} aria-label={t("calendar.description")} rows={Math.max(1, description.split("\n").length)} className={clsx("min-h-9 border-transparent bg-transparent px-2 py-2 shadow-none hover:bg-white/60 focus:min-h-24 focus:resize-y focus:border-blue-600 focus:bg-white focus-visible:ring-0", description ? "min-h-24 resize-y" : "resize-none")} />
               </div>
               <div className="grid grid-cols-[24px_minmax(0,1fr)] items-center gap-3">
-                <Palette aria-hidden="true" className="h-5 w-5 text-neutral-600" />
-                <div role="radiogroup" aria-label={t("calendar.eventColor")} className="flex flex-wrap items-center gap-1.5 px-2">
-                  {FOLDER_COLOR_OPTIONS.map((option) => (
-                    <button key={option.value} type="button" role="radio" aria-label={t(folderColorKeys[option.value])} title={t(folderColorKeys[option.value])} aria-checked={color === option.value} onClick={() => setColor(option.value)}
-                      className={`h-7 w-7 rounded-full border-2 transition-transform hover:scale-110 ${color === option.value ? "border-neutral-900 ring-2 ring-neutral-300 ring-offset-2" : "border-transparent"}`}
-                      style={{ backgroundColor: option.value }} />
-                  ))}
+                <Palette aria-hidden="true" className="h-5 w-5 text-fg-secondary" />
+                <div className="px-2">
+                  <ColorSwatches
+                    value={useCalendarColor
+                      ? multipleCalendars
+                        ? "__calendar"
+                        : opaqueColor(selectedCalendar?.color ?? DEFAULT_FOLDER_COLOR)
+                      : opaqueColor(color)}
+                    onChange={(next) => { setColor(next); setUseCalendarColor(false); }}
+                    calendarColor={!!calendars?.length && (multipleCalendars || (!useCalendarColor && (canManageCalendars || (!!editing && editing.useCalendarColor !== undefined)))) ? {
+                      value: selectedCalendar ? opaqueColor(selectedCalendar.color) : DEFAULT_FOLDER_COLOR,
+                      selected: useCalendarColor,
+                      label: t("calendar.calendarColor"),
+                      onSelect: () => setUseCalendarColor(true),
+                    } : undefined}
+                    label={t("calendar.eventColor")}
+                    name="event-color"
+                    disabled={pendingAction === "save"}
+                  />
                 </div>
               </div>
               <div className="grid grid-cols-[24px_minmax(0,1fr)] gap-3 pt-6">

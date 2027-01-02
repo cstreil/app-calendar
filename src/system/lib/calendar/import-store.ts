@@ -33,6 +33,8 @@ export type CalendarImportInput = {
 	skipDeclined: boolean;
 	/** Target calendar: undefined = the default calendar, null = the base calendar, else one of the user's calendars. */
 	calendarId?: string | null;
+	/** True when a new calendar was made for this file: imported events show its colour. Otherwise they keep `color`. */
+	useCalendarColor?: boolean;
 	/** The VEVENT blocks of one UID each. */
 	groups: string[];
 };
@@ -91,7 +93,7 @@ export async function importCalendarGroups(db: AppDatabase, input: CalendarImpor
 	if (multipleReady) {
 		for (const row of plan.rows) {
 			row.calendarId = targetCalendarId;
-			row.useCalendarColor = false;
+			row.useCalendarColor = input.useCalendarColor === true;
 		}
 	}
 	// Fill organizer/participants from the raw VEVENT where we can, on the series base row only.

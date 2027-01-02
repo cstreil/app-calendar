@@ -22,6 +22,7 @@ import { ShortcutsProvider } from "@mailflare/plugin-sdk/host/components/shortcu
 import clsx from "clsx";
 import { CalendarLogoBlock } from "./calendar-logo-block";
 import { CalendarMobileUpcoming } from "./calendar-mobile-upcoming";
+import { CalendarWorkspaceProvider } from "./calendar-workspace";
 import { useDashboardState } from "@mailflare/plugin-sdk/host/app/(dashboard)/dashboard-state";
 import { useAssistantAvailability } from "@mailflare/plugin-sdk/host/app/(dashboard)/use-assistant-availability";
 import { RouteTitle } from "@mailflare/plugin-sdk/host/components/route-title";
@@ -42,6 +43,7 @@ export default function CalendarLayout({ children }: { children: React.ReactNode
 
   return (
     <AuthGuard requireFeature="calendar">
+      <CalendarWorkspaceProvider>
       <SidebarProvider mobileOverlay>
         <MailboxProvider>
           <ComposeProvider>
@@ -84,6 +86,7 @@ export default function CalendarLayout({ children }: { children: React.ReactNode
           </ComposeProvider>
         </MailboxProvider>
       </SidebarProvider>
+      </CalendarWorkspaceProvider>
     </AuthGuard>
   );
 }

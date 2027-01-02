@@ -71,13 +71,34 @@ test("a time-of-day shift moves each override's recurrence id", async () => {
 	assert.deepEqual(rows, [{ id: "o1", r: 100 + 3600 }, { id: "o2", r: 200 + 3600 }, { id: "o3", r: 300 + 3600 }, { id: "p1", r: 100 }]);
 });
 
-test("splitting a DAV series at this and following ends the master, adds the new series and drops the overrides at or after the split", async () => {
+test("splitting a DAV series and following converts plain overrides into native overrides on the fork", async () => {
 	const { orm, sqlite, ids } = setup();
 	const at = new Date(200 * 1000);
 	const fresh = { id: "n1", userId: "u1", title: "New", startsAt: at, endsAt: new Date(300 * 1000), createdAt: new Date(1000), updatedAt: new Date(1000) };
 	await splitSeriesRows(orm, "u1", { id: "m1", davObjectId: "m1" }, at, fresh, { title: "Ended", updatedAt: new Date(2000) });
 	assert.deepEqual(ids(), ["m1", "m2", "n1", "native", "o1", "p1"]);
 	assert.equal(sqlite.prepare("SELECT title FROM calendar_events WHERE id = 'm1'").get().title, "Ended");
+	assert.equal(sqlite.prepare("SELECT dav_object_id FROM calendar_events WHERE id = 'n1'").get().dav_object_id, null);
+	const overrides = sqlite.prepare("SELECT occurrence_ms, title FROM calendar_event_overrides WHERE event_id = 'n1' ORDER BY occurrence_ms").all();
+	assert.deepEqual(overrides, [{ occurrence_ms: 200000, title: "E" }, { occurrence_ms: 300000, title: "E" }]);
+});
+
+test("splitting a DAV series keeps overrides as DAV rows on a promoted fork when native tables cannot hold their data", async () => {
+	const { orm, sqlite, ids } = setup();
+	sqlite.exec("UPDATE calendar_events SET response_status = 'declined' WHERE id = 'o2'");
+	const at = new Date(200 * 1000);
+	const fresh = { id: "n1", userId: "u1", title: "New", startsAt: at, endsAt: new Date(300 * 1000), createdAt: new Date(1000), updatedAt: new Date(1000) };
+	await splitSeriesRows(orm, "u1", { id: "m1", davObjectId: "m1" }, at, fresh, { title: "Ended", updatedAt: new Date(2000) });
+	assert.deepEqual(ids(), ["m1", "m2", "n1", "native", "o1", "o2", "o3", "p1"]);
+	assert.equal(sqlite.prepare("SELECT dav_object_id FROM calendar_events WHERE id = 'n1'").get().dav_object_id, "n1");
+	assert.deepEqual(sqlite.prepare("SELECT id, dav_object_id FROM calendar_events WHERE id IN ('o2', 'o3') ORDER BY id").all(), [
+		{ id: "o2", dav_object_id: "n1" }, { id: "o3", dav_object_id: "n1" },
+	]);
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM calendar_event_overrides WHERE event_id = 'n1'").get().n, 0);
+	const stored = sqlite.prepare("SELECT body FROM dav_calendar_objects WHERE id = 'n1'").get();
+	assert.ok(stored?.body, "the promoted fork stores its rendered body");
+	assert.match(stored.body, /RECURRENCE-ID/i);
+	assert.match(stored.body, /SUMMARY:E/i);
 });
 
 test("splitting a native series leaves other rows alone", async () => {

@@ -5,7 +5,8 @@ import { expandEvent, parseRrule } from "@mailflare/plugin-sdk/host/lib/calendar
 import { calendarEventOverrides, calendarEvents, davCalendarObjects } from "@mailflare/plugin-sdk/host/db/schema";
 import { dateFromZonedFields, normalizeTimeZone, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { isPlainObject, lowerAddress, safeJson } from "../system/lib/calendar/jscalendar-util";
-import { calendarIdFor, calendarStateToken, isCalendarMaster, parseLocalArg, parseTimeZoneArg } from "./events";
+import { calendarJmapIdForStored, type Calendar } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
+import { calendarStateToken, isCalendarMaster, loadCalendarList, parseLocalArg, parseTimeZoneArg } from "./events";
 
 type QueryEventRow = CalendarEventRow & { objectUid: string | null };
 
@@ -21,6 +22,7 @@ type QueryOverride = {
 
 type QueryData = {
 	row: QueryEventRow;
+	calendarJmapId: string;
 	occurrenceOverrides: QueryOverride[];
 	davOverrides: QueryOverride[];
 };
@@ -107,7 +109,7 @@ function filterNeedsOverrides(filter: FilterNode | null): boolean {
 	return keys.some((key) => key !== "inCalendar" && key !== "uid");
 }
 
-async function loadQueryData(ctx: JmapAreaContext, needsOverrides: boolean): Promise<QueryData[]> {
+async function loadQueryData(ctx: JmapAreaContext, needsOverrides: boolean, calendars: Calendar[]): Promise<QueryData[]> {
 	const multipleReady = await calendarMultipleReady(ctx.db);
 	const selected = await ctx.db
 		.select({ ...calendarEventColumns(true, multipleReady), objectUid: davCalendarObjects.uid })
@@ -115,7 +117,8 @@ async function loadQueryData(ctx: JmapAreaContext, needsOverrides: boolean): Pro
 		.leftJoin(davCalendarObjects, eq(davCalendarObjects.id, calendarEvents.id))
 		.where(and(eq(calendarEvents.userId, ctx.userId), isCalendarMaster));
 	const baseRows = selected as unknown as QueryEventRow[];
-	if (!needsOverrides) return baseRows.map((row) => ({ row, occurrenceOverrides: [], davOverrides: [] }));
+	const calendarJmapId = (row: QueryEventRow) => calendarJmapIdForStored(ctx.userId, row.calendarId, calendars);
+	if (!needsOverrides) return baseRows.map((row) => ({ row, calendarJmapId: calendarJmapId(row), occurrenceOverrides: [], davOverrides: [] }));
 	const occurrenceByEvent = new Map<string, QueryOverride[]>();
 	const davByMaster = new Map<string, QueryOverride[]>();
 	if (baseRows.length) {
@@ -155,6 +158,7 @@ async function loadQueryData(ctx: JmapAreaContext, needsOverrides: boolean): Pro
 	}
 	return baseRows.map((row) => ({
 		row,
+		calendarJmapId: calendarJmapId(row),
 		occurrenceOverrides: occurrenceByEvent.get(row.id) ?? [],
 		davOverrides: davByMaster.get(row.id) ?? [],
 	}));
@@ -317,7 +321,7 @@ function eventStartsBefore(data: QueryData, instant: number): Match {
 
 function conditionMatches(condition: Condition, data: QueryData, userId: string): Match {
 	const row = data.row;
-	if (condition.inCalendar !== undefined && condition.inCalendar !== calendarIdFor(userId)) return false;
+	if (condition.inCalendar !== undefined && condition.inCalendar !== data.calendarJmapId) return false;
 	if (condition.uid !== undefined && computedUid(data) !== condition.uid) return false;
 	if (condition.after !== undefined) {
 		const result = eventEndsAfter(data, condition.after);
@@ -417,7 +421,8 @@ export async function calendarEventQuery(ctx: JmapAreaContext, args: Record<stri
 	}
 	const calculateTotal = args.calculateTotal === true;
 
-	const [state, data] = await Promise.all([calendarStateToken(ctx), loadQueryData(ctx, filterNeedsOverrides(parsedFilter.filter))]);
+	const [state, calendars] = await Promise.all([calendarStateToken(ctx), loadCalendarList(ctx)]);
+	const data = await loadQueryData(ctx, filterNeedsOverrides(parsedFilter.filter), calendars);
 	const matched: QueryData[] = [];
 	for (const item of data) {
 		const result = filterMatches(parsedFilter.filter, item, ctx.userId);

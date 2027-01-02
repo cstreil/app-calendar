@@ -34,6 +34,8 @@ export type EventFields = {
 	privacy: string | null;
 	eventStatus: string | null;
 	freeBusyStatus: string | null;
+	/** The client's event colour, when its master VEVENT carries a COLOR property. */
+	color: string | null;
 };
 export type MasterFields = EventFields & { repeat: "none" | "daily" | "weekly" | "monthly" | "weekdays" | "custom"; repeatDays: string; repeatAnchorDay: number | null; repeatUntil: Date | null; rrule: string | null; excludedOccurrences: number[] };
 export type OverrideFields = EventFields & { recurrenceId: Date };
@@ -106,6 +108,7 @@ function mapEvent(event: Component, userZone: string, addresses: Set<string>, pe
 	const status = (firstProp(event, "STATUS")?.value ?? "").trim().toUpperCase();
 	const classValue = (firstProp(event, "CLASS")?.value ?? "").trim().toUpperCase();
 	const transp = (firstProp(event, "TRANSP")?.value ?? "").trim().toUpperCase();
+	const color = clip(unescapeText(firstProp(event, "COLOR")?.value ?? "").trim(), 64) || null;
 	const responseStatus = status === "CANCELLED" ? "cancelled" : external && own ? own : status === "TENTATIVE" ? "tentative" : null;
 	const organizerRaw = (firstProp(event, "ORGANIZER")?.value ?? "").trim().replace(/^mailto:/i, "");
 	return {
@@ -125,6 +128,7 @@ function mapEvent(event: Component, userZone: string, addresses: Set<string>, pe
 		privacy: classValue === "PUBLIC" ? "public" : classValue === "PRIVATE" ? "private" : classValue === "CONFIDENTIAL" ? "secret" : classValue ? "private" : null,
 		eventStatus: status === "CANCELLED" ? "cancelled" : status === "TENTATIVE" ? "tentative" : status === "CONFIRMED" ? "confirmed" : null,
 		freeBusyStatus: transp === "TRANSPARENT" ? "free" : transp === "OPAQUE" ? "busy" : null,
+		color,
 	};
 }
 

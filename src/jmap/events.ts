@@ -10,10 +10,10 @@ import type { JmapAreaContext, JmapMethodResult } from "@mailflare/plugin-sdk/ho
 import { listOwnAddresses } from "@mailflare/plugin-sdk/host/lib/calendar/invite-store";
 import { calendarEventIsOrigin } from "@mailflare/plugin-sdk/host/lib/calendar/origin";
 import { calendarEventColumns, calendarEventUid, calendarEventsWriteTable, calendarMultipleReady, calendarRowsHash, calendarSchemaReady, ensureCalendarUidsForUser, findCalendarUidConflict, type CalendarEventRow } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
-import { defaultCalendarIdForUser, effectiveCalendarId } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
+import { calendarJmapIdForStored, listCalendars, type Calendar } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { calendarSequenceGuardStatements, withCalendarSchemaColumns } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { isValidTimeZone, normalizeTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
-import { applyCalendarEventPatch, calendarEventToJscalendar, createCalendarEventState, MAX_CALENDAR_EVENT_BYTES } from "../system/lib/calendar/jscalendar";
+import { applyCalendarEventPatch, calendarEventToJscalendar, createCalendarEventState, deepEqualJson, MAX_CALENDAR_EVENT_BYTES } from "../system/lib/calendar/jscalendar";
 import { decideCalendarBody } from "../dav/calendar-merge";
 import { occurrenceOverrideRow } from "../dav/calendar-store";
 import type { CalendarEventInput, CalendarEventRow as JscalendarRow, CalendarEventState, JscalendarEvent, JscalendarPatchObject } from "../system/lib/calendar/jscalendar";
@@ -174,6 +174,29 @@ export async function calendarStateToken(ctx: JmapAreaContext): Promise<string> 
 	return (await calendarAreaState(ctx)).state;
 }
 
+/** The user's calendars in display order, loaded at most once per read-only request memo. */
+export function loadCalendarList(ctx: JmapAreaContext): Promise<Calendar[]> {
+	return memoized(ctx, "calendars:list", () => listCalendars(ctx.db, ctx.userId));
+}
+
+function resolveCalendarIdRef(ctx: JmapAreaContext, raw: string): string | null {
+	if (!raw.startsWith("#")) return raw;
+	const key = raw.slice(1);
+	return Object.hasOwn(ctx.createdIds, key) ? ctx.createdIds[key] : null;
+}
+
+function calendarForStored(calendars: Calendar[], storedCalendarId: string | null | undefined): Calendar {
+	return calendars.find((calendar) => calendar.id === storedCalendarId) ?? calendars.find((calendar) => calendar.isBase)!;
+}
+
+function calendarForJmapId(calendars: Calendar[], jmapId: string): Calendar | null {
+	return calendars.find((calendar) => calendar.jmapId === jmapId) ?? null;
+}
+
+function storedCalendarIdOf(calendar: Calendar): string | null {
+	return calendar.isBase ? null : calendar.id;
+}
+
 /** First-use UID backfill + schema probe for the read paths; never fails a request. */
 export async function ensureCalendarReadReady(ctx: JmapAreaContext): Promise<void> {
 	const ready = await calendarSchemaReady(ctx.db);
@@ -229,7 +252,7 @@ export async function loadCalendarMastersByIds(ctx: JmapAreaContext, ids: string
 export async function loadCalendarEventBundles(
 	ctx: JmapAreaContext,
 	rows: CalendarEventRow[],
-	context: { ownAddresses: string[]; accountTimeZone: string },
+	context: { ownAddresses: string[]; accountTimeZone: string; calendars: Calendar[] },
 ): Promise<Map<string, CalendarEventBundle>> {
 	const byId = new Map<string, CalendarEventBundle>();
 	if (!rows.length) return byId;
@@ -296,7 +319,7 @@ export async function loadCalendarEventBundles(
 			input: {
 				id: row.id,
 				userId: ctx.userId,
-				calendarId: calendarIdFor(ctx.userId),
+				calendarId: calendarJmapIdForStored(ctx.userId, row.calendarId, context.calendars),
 				master: row,
 				davOverrides,
 				occurrenceOverrides,
@@ -314,10 +337,11 @@ export async function loadCalendarEventBundles(
 export function calendarEventFromBundle(
 	ctx: JmapAreaContext,
 	bundle: CalendarEventBundle,
-	options: { ownAddresses: string[]; accountTimeZone: string; includeICalendar?: boolean },
+	options: { ownAddresses: string[]; accountTimeZone: string; includeICalendar?: boolean; calendars: Calendar[] },
 ): JscalendarEvent {
+	const calendarId = bundle.input.calendarId ?? calendarJmapIdForStored(ctx.userId, bundle.row.calendarId, options.calendars);
 	return withCalendarVendorData(ctx, calendarEventToJscalendar(bundle.input, {
-		calendarId: calendarIdFor(ctx.userId),
+		calendarId,
 		ownAddresses: options.ownAddresses,
 		accountTimeZone: options.accountTimeZone,
 		storedUid: bundle.stored?.uid ?? null,
@@ -325,11 +349,16 @@ export function calendarEventFromBundle(
 	}));
 }
 
-function eventFromState(ctx: JmapAreaContext, state: CalendarEventState, options: { ownAddresses: string[]; accountTimeZone: string }): JscalendarEvent {
+function eventFromState(
+	ctx: JmapAreaContext,
+	state: CalendarEventState,
+	options: { ownAddresses: string[]; accountTimeZone: string; calendars: Calendar[]; calendarJmapId?: string },
+): JscalendarEvent {
+	const calendarId = options.calendarJmapId ?? calendarJmapIdForStored(ctx.userId, state.master.calendarId, options.calendars);
 	return withCalendarVendorData(ctx, calendarEventToJscalendar({
 		id: state.master.id,
 		userId: ctx.userId,
-		calendarId: calendarIdFor(ctx.userId),
+		calendarId,
 		master: state.master,
 		davOverrides: state.davOverrides,
 		occurrenceOverrides: state.occurrenceOverrides,
@@ -339,7 +368,7 @@ function eventFromState(ctx: JmapAreaContext, state: CalendarEventState, options
 		ownAddresses: options.ownAddresses,
 		accountTimeZone: options.accountTimeZone,
 	}, {
-		calendarId: calendarIdFor(ctx.userId),
+		calendarId,
 		ownAddresses: options.ownAddresses,
 		accountTimeZone: options.accountTimeZone,
 		storedUid: state.uid,
@@ -410,7 +439,7 @@ export async function calendarEventGet(ctx: JmapAreaContext, args: Record<string
 	const requestedIds = rawIds === undefined || rawIds === null ? null : [...new Set(rawIds as string[])];
 	if (requestedIds && requestedIds.length > CALENDAR_LIMITS.maxObjectsInGet) return { type: "requestTooLarge" };
 
-	const [state, account, ownAddresses] = await Promise.all([calendarStateToken(ctx), loadCalendarAccount(ctx), calendarOwnAddresses(ctx)]);
+	const [state, account, ownAddresses, calendars] = await Promise.all([calendarStateToken(ctx), loadCalendarAccount(ctx), calendarOwnAddresses(ctx), loadCalendarList(ctx)]);
 	let rows: CalendarEventRow[] = [];
 	const notFound: string[] = [];
 	if (requestedIds === null) {
@@ -431,12 +460,12 @@ export async function calendarEventGet(ctx: JmapAreaContext, args: Record<string
 			else notFound.push(id);
 		}
 	}
-	const bundles = await loadCalendarEventBundles(ctx, rows, { ownAddresses, accountTimeZone: account.timeZone });
+	const bundles = await loadCalendarEventBundles(ctx, rows, { ownAddresses, accountTimeZone: account.timeZone, calendars });
 	const includeICalendar = requestedProperties !== null && requestedProperties.includes("iCalendar");
 	const list: Record<string, unknown>[] = [];
 	for (const row of rows) {
 		const bundle = bundles.get(row.id)!;
-		const event = calendarEventFromBundle(ctx, bundle, { ownAddresses, accountTimeZone: account.timeZone, includeICalendar });
+		const event = calendarEventFromBundle(ctx, bundle, { ownAddresses, accountTimeZone: account.timeZone, includeICalendar, calendars });
 		if (wantsUtc) Object.assign(event, utcRangeOf(event, queryZone));
 		filterOverridesByTime(event, queryZone, before, after);
 		if (requestedProperties === null) {
@@ -572,6 +601,7 @@ function overrideSnapshots(input: CalendarEventInput): SchedulingOverride[] {
 			participants: row.participants ?? null,
 			status: row.eventStatus ?? row.responseStatus ?? null,
 			alerts: row.alerts ? safeJson<unknown>(row.alerts, null) : null,
+			mailboxId: row.mailboxId ?? null,
 		});
 	}
 	return overrides;
@@ -773,9 +803,9 @@ function realChangedProperties(before: JscalendarEvent, after: JscalendarEvent, 
 	return changed;
 }
 
-function ownParticipantId(event: JscalendarEvent, ownAddresses: ReadonlySet<string>): string | null {
-	if (!isPlainObject(event.participants)) return null;
-	for (const [id, participant] of Object.entries(event.participants)) {
+function ownParticipantId(participants: unknown, ownAddresses: ReadonlySet<string>): string | null {
+	if (!isPlainObject(participants)) return null;
+	for (const [id, participant] of Object.entries(participants)) {
 		if (!isPlainObject(participant)) continue;
 		const address = lowerAddress(String(participant.calendarAddress ?? participant.email ?? ""));
 		if (address && ownAddresses.has(address)) return id;
@@ -785,73 +815,84 @@ function ownParticipantId(event: JscalendarEvent, ownAddresses: ReadonlySet<stri
 
 const RSVP_FIELDS: Record<string, true> = { participationStatus: true, expectReply: true, scheduleSequence: true, scheduleUpdated: true };
 
-function sameJson(left: unknown, right: unknown): boolean {
-	return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
-}
-
 function rsvpFieldsAllowed(before: Record<string, unknown> | undefined, after: Record<string, unknown> | undefined): boolean {
 	if (before !== undefined && !isPlainObject(before)) return false;
 	if (after !== undefined && !isPlainObject(after)) return false;
 	const keys = new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})]);
 	for (const key of keys) {
 		if (RSVP_FIELDS[key]) continue;
-		if (!sameJson((before ?? {})[key], (after ?? {})[key])) return false;
+		if (!deepEqualJson((before ?? {})[key], (after ?? {})[key])) return false;
 	}
 	return true;
 }
 
 function participantsAllowedDiff(before: unknown, after: unknown, ownId: string | null): boolean {
-	if (ownId === null) return sameJson(before, after);
+	if (ownId === null) return deepEqualJson(before, after);
 	if (!isPlainObject(before) || !isPlainObject(after)) return false;
 	const ids = new Set([...Object.keys(before), ...Object.keys(after)]);
 	for (const id of ids) {
 		if (id === ownId) {
 			if (!isPlainObject(before[id]) || !isPlainObject(after[id])) return false;
 			if (!rsvpFieldsAllowed(before[id] as Record<string, unknown>, after[id] as Record<string, unknown>)) return false;
-		} else if (!sameJson(before[id], after[id])) return false;
+		} else if (!deepEqualJson(before[id], after[id])) return false;
 	}
 	return true;
 }
 
-function overrideParticipantsAllowedDiff(before: unknown, after: unknown, ownId: string | null): boolean {
-	if (ownId === null) return sameJson(before, after);
-	if (before === undefined || before === null) {
-		if (!isPlainObject(after)) return false;
-		if (Object.keys(after).some((key) => key !== "participants")) return false;
-		const participants = after.participants;
-		if (!isPlainObject(participants)) return false;
-		const ids = Object.keys(participants);
-		if (ids.some((id) => id !== ownId)) return false;
-		if (!ids.length) return true;
-		return rsvpFieldsAllowed(undefined, isPlainObject(participants[ownId]) ? participants[ownId] as Record<string, unknown> : undefined);
+function effectiveParticipantsDiff(before: unknown, after: unknown, ownAddresses: ReadonlySet<string>): boolean {
+	const ownBefore = ownParticipantId(before, ownAddresses);
+	const ownAfter = ownParticipantId(after, ownAddresses);
+	if (ownBefore === null || ownAfter === null) return ownBefore === ownAfter && deepEqualJson(before, after);
+	if (ownBefore !== ownAfter) return false;
+	return participantsAllowedDiff(before, after, ownBefore);
+}
+
+function overrideParticipantsAllowedDiff(
+	existing: JscalendarEvent,
+	next: JscalendarEvent,
+	before: unknown,
+	after: unknown,
+	ownAddresses: ReadonlySet<string>,
+): boolean {
+	const beforeObject = isPlainObject(before) ? before as Record<string, unknown> : null;
+	const afterObject = isPlainObject(after) ? after as Record<string, unknown> : null;
+	if (!beforeObject) {
+		if (!afterObject) return true;
+		if (Object.keys(afterObject).some((name) => name !== "participants")) return false;
+		const beforeParticipants = isPlainObject(existing.participants) ? existing.participants : {};
+		const afterParticipants = isPlainObject(afterObject.participants) ? afterObject.participants : next.participants ?? {};
+		return effectiveParticipantsDiff(beforeParticipants, afterParticipants, ownAddresses);
 	}
-	if (after === undefined || after === null) return false;
-	if (!isPlainObject(before) || !isPlainObject(after)) return false;
-	const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
-	for (const key of keys) {
-		if (key === "participants") continue;
-		if (!sameJson(before[key], after[key])) return false;
+	if (!afterObject) return false;
+	for (const name of new Set([...Object.keys(beforeObject), ...Object.keys(afterObject)])) {
+		if (name === "participants") continue;
+		if (!deepEqualJson(beforeObject[name], afterObject[name])) return false;
 	}
-	return participantsAllowedDiff(before.participants, after.participants, ownId);
+	const beforeParticipants = isPlainObject(beforeObject.participants)
+		? beforeObject.participants
+		: isPlainObject(existing.participants) ? existing.participants : {};
+	const afterParticipants = isPlainObject(afterObject.participants)
+		? afterObject.participants
+		: isPlainObject(next.participants) ? next.participants : {};
+	return effectiveParticipantsDiff(beforeParticipants, afterParticipants, ownAddresses);
 }
 
 function nonOriginViolations(existing: JscalendarEvent, next: JscalendarEvent, changed: string[], ownAddresses: ReadonlySet<string>): string[] {
 	const violations: string[] = [];
 	for (const name of changed) {
-		if (PER_USER_PROPERTIES[name]) continue;
+		if (PER_USER_PROPERTIES[name] || name === "calendarIds") continue;
 		if (name === "participants" || name === "recurrenceOverrides") continue;
 		violations.push(name);
 	}
-	if (changed.includes("participants") && !participantsAllowedDiff(existing.participants, next.participants, ownParticipantId(existing, ownAddresses))) {
+	if (changed.includes("participants") && !participantsAllowedDiff(existing.participants, next.participants, ownParticipantId(existing.participants, ownAddresses))) {
 		violations.push("participants");
 	}
 	if (changed.includes("recurrenceOverrides")) {
 		const before = isPlainObject(existing.recurrenceOverrides) ? existing.recurrenceOverrides : {};
 		const after = isPlainObject(next.recurrenceOverrides) ? next.recurrenceOverrides : {};
 		const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
-		const ownId = ownParticipantId(existing, ownAddresses);
 		for (const key of keys) {
-			if (!overrideParticipantsAllowedDiff(before[key], after[key], ownId)) {
+			if (!overrideParticipantsAllowedDiff(existing, next, before[key], after[key], ownAddresses)) {
 				violations.push("recurrenceOverrides");
 				break;
 			}
@@ -893,6 +934,8 @@ type CreateCandidate = {
 	renderedSequence: number;
 	bodyBytes: number;
 	autoOrganizer: boolean;
+	targetCalendarId: string | null;
+	calendarJmapId: string;
 };
 
 type UpdateCandidate = {
@@ -913,6 +956,11 @@ type UpdateCandidate = {
 	bodyBytes: number;
 	oldBytes: number;
 	beforeSnapshot: SchedulingEventState;
+	currentCalendarJmapId: string;
+	currentStoredCalendarId: string | null;
+	targetCalendarId: string | null;
+	targetCalendarJmapId: string;
+	calendarPatched: boolean;
 };
 
 type DestroyCandidate = {
@@ -929,7 +977,7 @@ async function prepareCreate(
 	ctx: JmapAreaContext,
 	creationId: string,
 	rawInput: unknown,
-	context: { ownAddresses: string[]; ownSet: ReadonlySet<string>; account: AccountInfo; now: Date },
+	context: { ownAddresses: string[]; ownSet: ReadonlySet<string>; account: AccountInfo; now: Date; calendars: Calendar[] },
 ): Promise<{ ok: true; candidate: CreateCandidate } | { ok: false; error: Record<string, unknown> }> {
 	if (!isPlainObject(rawInput)) return { ok: false, error: invalidProperties([], "A created CalendarEvent must be an object") };
 	if (hasOwn(rawInput, "inviteStatus")) return { ok: false, error: invalidProperties(["inviteStatus"], "inviteStatus is set by the server") };
@@ -937,10 +985,18 @@ async function prepareCreate(
 	for (const key of Object.keys(input)) {
 		if (input[key] === null || input[key] === undefined) delete input[key];
 	}
-	const calendarId = calendarIdFor(ctx.userId);
-	if (!isPlainObject(input.calendarIds) || Object.keys(input.calendarIds).length !== 1 || input.calendarIds[calendarId] !== true) {
-		return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name this calendar") };
+	if (!isPlainObject(input.calendarIds) || Object.keys(input.calendarIds).length !== 1) {
+		return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name exactly one calendar") };
 	}
+	const rawCalendarKey = Object.keys(input.calendarIds)[0]!;
+	const resolvedCalendarId = resolveCalendarIdRef(ctx, rawCalendarKey);
+	const targetCalendar = resolvedCalendarId ? calendarForJmapId(context.calendars, resolvedCalendarId) : null;
+	if (!targetCalendar || input.calendarIds[rawCalendarKey] !== true) {
+		return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name one of this account's calendars") };
+	}
+	const calendarId = targetCalendar.jmapId;
+	const targetCalendarId = storedCalendarIdOf(targetCalendar);
+	input.calendarIds = { [calendarId]: true };
 	const readOnly = ["method", "virtualLocations", "iCalendar"].filter((key) => hasOwn(input, key));
 	if (readOnly.length) return { ok: false, error: invalidProperties(readOnly) };
 	for (const key of ["id", "baseEventId", "created", "updated", "isOrigin"]) delete input[key];
@@ -961,6 +1017,8 @@ async function prepareCreate(
 		isOrigin,
 	});
 	if (!result.ok) return { ok: false, error: result.error as Record<string, unknown> };
+	result.state.master.calendarId = targetCalendarId;
+	result.state.master.useCalendarColor = !hasOwn(input, "color");
 	const body = result.state.body ?? "";
 	const bodyBytes = new TextEncoder().encode(body).byteLength;
 	if (bodyBytes > CALENDAR_LIMITS.maxEventBytes) return { ok: false, error: { type: "tooLarge", description: "The calendar event exceeds 1 MiB" } };
@@ -986,6 +1044,8 @@ async function prepareCreate(
 			renderedSequence: result.event.sequence ?? 0,
 			bodyBytes,
 			autoOrganizer,
+			targetCalendarId,
+			calendarJmapId: calendarId,
 		},
 	};
 }
@@ -1001,10 +1061,12 @@ async function prepareUpdate(
 	id: string,
 	rawPatch: unknown,
 	bundle: CalendarEventBundle,
-	context: { ownAddresses: string[]; ownSet: ReadonlySet<string>; account: AccountInfo; now: Date },
+	context: { ownAddresses: string[]; ownSet: ReadonlySet<string>; account: AccountInfo; now: Date; calendars: Calendar[] },
 ): Promise<{ ok: true; candidate: UpdateCandidate } | { ok: false; error: Record<string, unknown> }> {
 	if (!isPlainObject(rawPatch)) return { ok: false, error: { type: "invalidPatch", description: "The update must be a patch object" } };
-	const existingEvent = calendarEventFromBundle(ctx, bundle, { ownAddresses: context.ownAddresses, accountTimeZone: context.account.timeZone });
+	const currentCalendar = calendarForStored(context.calendars, bundle.row.calendarId);
+	const currentCalendarJmapId = calendarJmapIdForStored(ctx.userId, bundle.row.calendarId, context.calendars);
+	const existingEvent = calendarEventFromBundle(ctx, bundle, { ownAddresses: context.ownAddresses, accountTimeZone: context.account.timeZone, calendars: context.calendars });
 	// One shared origin decision with web, delete and transfer (imported and shared-mailbox own events mail).
 	const existingIsOrigin = calendarEventIsOrigin({
 		id: bundle.row.id,
@@ -1019,10 +1081,67 @@ async function prepareUpdate(
 	// sub-property of an override that is not there yet.
 	const patch = cloneJson(rawPatch) as Record<string, unknown>;
 	const userPatchTop = [...new Set(Object.keys(patch).map((key) => pointerSegments(key)?.[0]).filter((key): key is string => !!key))];
+	let targetCalendar = currentCalendar;
+	const calendarIdsKeys = Object.keys(patch).filter((key) => pointerSegments(key)?.[0] === "calendarIds");
+	const calendarPatched = calendarIdsKeys.length > 0;
+	if (calendarPatched) {
+		const paths = calendarIdsKeys.map((key) => ({ key, segments: pointerSegments(key)! }));
+		for (let index = 0; index < paths.length; index++) {
+			for (let other = index + 1; other < paths.length; other++) {
+				const left = paths[index]!.segments;
+				const right = paths[other]!.segments;
+				const shorter = Math.min(left.length, right.length);
+				let overlap = true;
+				for (let depth = 0; depth < shorter; depth++) {
+					if (left[depth] !== right[depth]) {
+						overlap = false;
+						break;
+					}
+				}
+				if (overlap) return { ok: false, error: { type: "invalidPatch", description: "calendarIds patch paths overlap" } };
+			}
+		}
+		const resolveCalendarId = (rawId: string): string | null => {
+			if (!rawId.startsWith("#")) return rawId;
+			return resolveCalendarIdRef(ctx, rawId);
+		};
+		let calendarMap: Record<string, true> = {};
+		const currentIds = existingEvent.calendarIds;
+		if (isPlainObject(currentIds)) {
+			for (const [rawId, flag] of Object.entries(currentIds)) if (flag === true) calendarMap[rawId] = true;
+		}
+		for (const { key, segments } of paths) {
+			const value = patch[key];
+			if (segments.length === 1) {
+				if (!isPlainObject(value)) return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name exactly one calendar") };
+				calendarMap = {};
+				for (const [rawId, flag] of Object.entries(value)) {
+					if (flag !== true) continue;
+					const resolved = resolveCalendarId(rawId);
+					if (!resolved) return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name one of this account's calendars") };
+					calendarMap[resolved] = true;
+				}
+				continue;
+			}
+			if (segments.length !== 2) return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name exactly one calendar") };
+			const resolved = resolveCalendarId(segments[1]!);
+			if (!resolved) return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name one of this account's calendars") };
+			if (value === true) calendarMap[resolved] = true;
+			else if (value === null || value === false) delete calendarMap[resolved];
+			else return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name exactly one calendar") };
+		}
+		const selected = Object.keys(calendarMap);
+		if (selected.length !== 1) return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name exactly one calendar") };
+		const requested = calendarForJmapId(context.calendars, selected[0]!);
+		if (!requested) return { ok: false, error: invalidProperties(["calendarIds"], "calendarIds must name one of this account's calendars") };
+		targetCalendar = requested;
+		for (const key of calendarIdsKeys) delete patch[key];
+		patch["calendarIds"] = { [requested.jmapId]: true };
+	}
 	const updatedAt = formatUtcDateTime(context.now);
 	const first = applyCalendarEventPatch(bundle.input, { ...patch, updated: updatedAt } as JscalendarPatchObject, {
 		userId: ctx.userId,
-		calendarId: calendarIdFor(ctx.userId),
+		calendarId: currentCalendarJmapId,
 		ownAddresses: context.ownAddresses,
 		accountTimeZone: context.account.timeZone,
 		now: context.now,
@@ -1030,6 +1149,7 @@ async function prepareUpdate(
 		isOrigin: existingIsOrigin,
 	});
 	if (!first.ok) return { ok: false, error: first.error as Record<string, unknown> };
+	first.state.master.calendarId = storedCalendarIdOf(targetCalendar);
 	const realChanged = realChangedProperties(existingEvent, first.event, first.changedProperties);
 	if (!realChanged.length) return { ok: false, error: { type: "__noop" } };
 	if (!existingIsOrigin) {
@@ -1070,6 +1190,11 @@ async function prepareUpdate(
 			bodyBytes,
 			oldBytes,
 			beforeSnapshot: snapshotOfBundle(bundle, existingEvent),
+			currentCalendarJmapId,
+			currentStoredCalendarId: storedCalendarIdOf(currentCalendar),
+			targetCalendarId: storedCalendarIdOf(targetCalendar),
+			targetCalendarJmapId: targetCalendar.jmapId,
+			calendarPatched,
 		},
 	};
 }
@@ -1084,7 +1209,7 @@ function updateCandidateWithSequence(
 	const patch: Record<string, unknown> = { ...candidate.patch, updated: formatUtcDateTime(context.now), sequence };
 	const result = applyCalendarEventPatch(candidate.bundle.input, patch as JscalendarPatchObject, {
 		userId: ctx.userId,
-		calendarId: calendarIdFor(ctx.userId),
+		calendarId: candidate.currentCalendarJmapId,
 		ownAddresses: context.ownAddresses,
 		accountTimeZone: context.account.timeZone,
 		now: context.now,
@@ -1092,6 +1217,7 @@ function updateCandidateWithSequence(
 		isOrigin: candidate.isOrigin,
 	});
 	if (!result.ok) return false;
+	result.state.master.calendarId = candidate.targetCalendarId;
 	candidate.patch = patch;
 	candidate.state = result.state;
 	candidate.event = result.event;
@@ -1109,7 +1235,7 @@ function createCandidateWithSequence(
 	const input = { ...candidate.input, sequence };
 	const result = createCalendarEventState(input as JscalendarEvent, {
 		userId: ctx.userId,
-		calendarId: calendarIdFor(ctx.userId),
+		calendarId: candidate.calendarJmapId,
 		ownAddresses: context.ownAddresses,
 		accountTimeZone: context.account.timeZone,
 		now: context.now,
@@ -1117,6 +1243,8 @@ function createCandidateWithSequence(
 		isOrigin: candidate.isOrigin,
 	});
 	if (!result.ok) return false;
+	result.state.master.calendarId = candidate.targetCalendarId;
+	result.state.master.useCalendarColor = !hasOwn(input, "color");
 	candidate.input = input;
 	candidate.state = result.state;
 	candidate.event = result.event;
@@ -1139,9 +1267,7 @@ async function statementsForCandidate(ctx: JmapAreaContext, candidate: Candidate
 	const master = state.master;
 	const body = state.body ?? "";
 	const bytes = candidate.bodyBytes;
-	const inheritedCalendarId = multipleReady
-		? candidate.kind === "create" ? await defaultCalendarIdForUser(ctx.db, ctx.userId) : await effectiveCalendarId(ctx.db, ctx.userId, master.calendarId)
-		: null;
+	const targetCalendarId = candidate.targetCalendarId;
 	if (candidate.kind === "create") {
 		const uid = candidate.event.uid ?? state.uid;
 		const insertValues = withCalendarSchemaColumns({
@@ -1151,12 +1277,12 @@ async function statementsForCandidate(ctx: JmapAreaContext, candidate: Candidate
 			mailboxId: master.mailboxId ?? null,
 			recurrenceId: null,
 			davObjectId: null,
-			...(multipleReady ? { calendarId: inheritedCalendarId, useCalendarColor: !hasOwn(candidate.input, "color") } : {}),
+			...(multipleReady ? { calendarId: targetCalendarId, useCalendarColor: !hasOwn(candidate.input, "color") } : {}),
 			createdAt: now,
 		}, true, multipleReady);
 		statements.push(db.insert(writeTable).values(insertValues as typeof calendarEvents.$inferInsert));
 		const davRows = (state.davOverrides ?? []).filter((row) => toDate(row.recurrenceId) !== null);
-		if (davRows.length) statements.push(...insertChunked(db, writeTable, davRows.map((row) => davOverrideInsert(row, master, ctx.userId, now, multipleReady, inheritedCalendarId)), 34));
+		if (davRows.length) statements.push(...insertChunked(db, writeTable, davRows.map((row) => davOverrideInsert(row, master, ctx.userId, now, multipleReady, targetCalendarId)), 34));
 		const occRows = (state.occurrenceOverrides ?? []).map((row) => ({
 			id: row.id,
 			eventId: candidate.eventId,
@@ -1222,9 +1348,12 @@ async function statementsForCandidate(ctx: JmapAreaContext, candidate: Candidate
 		uid: existing.uid ? existing.uid : undefined,
 		lastRemindedStart: patchTouchesAlerts(candidate.patch) ? null : master.lastRemindedStart ?? existing.lastRemindedStart ?? null,
 	}) as Record<string, unknown>;
-	if (multipleReady && Object.keys(candidate.patch).some((key) => key === "color" || key === "/color")) {
-		const patchedColor = topPatchValue(candidate.patch, "color");
-		values.useCalendarColor = patchedColor === null || patchedColor === undefined;
+	if (multipleReady) {
+		if (candidate.calendarPatched) values.calendarId = targetCalendarId;
+		if (Object.keys(candidate.patch).some((key) => key === "color" || key === "/color")) {
+			const patchedColor = topPatchValue(candidate.patch, "color");
+			values.useCalendarColor = patchedColor === null || patchedColor === undefined;
+		}
 	}
 	statements.push(db.update(calendarEvents).set(values as Partial<typeof calendarEvents.$inferInsert>).where(and(
 		eq(calendarEvents.id, existing.id),
@@ -1232,13 +1361,20 @@ async function statementsForCandidate(ctx: JmapAreaContext, candidate: Candidate
 		eq(calendarEvents.eventSequence, existing.eventSequence ?? 0),
 	)));
 	const recurrenceChanged = state.davOverrides !== bundle.input.davOverrides || state.occurrenceOverrides !== bundle.input.occurrenceOverrides || state.occurrenceResponses !== bundle.input.occurrenceResponses;
+	if (multipleReady && candidate.calendarPatched && targetCalendarId !== candidate.currentStoredCalendarId && !recurrenceChanged) {
+		statements.push(db.update(calendarEvents).set({ calendarId: targetCalendarId, updatedAt: now }).where(and(
+			eq(calendarEvents.userId, ctx.userId),
+			eq(calendarEvents.davObjectId, existing.id),
+			ne(calendarEvents.id, existing.id),
+		)));
+	}
 	let davRows: JscalendarRow[] = bundle.input.davOverrides ?? [];
 	if (recurrenceChanged) {
 		davRows = (state.davOverrides ?? []).filter((row) => toDate(row.recurrenceId) !== null);
 		statements.push(db.delete(calendarEvents).where(and(eq(calendarEvents.userId, ctx.userId), eq(calendarEvents.davObjectId, existing.id), ne(calendarEvents.id, existing.id))));
 		statements.push(db.delete(calendarEventOverrides).where(eq(calendarEventOverrides.eventId, existing.id)));
 		statements.push(db.delete(calendarOccurrenceResponses).where(and(eq(calendarOccurrenceResponses.eventId, existing.id), gt(calendarOccurrenceResponses.occurrenceMs, 0))));
-		if (davRows.length) statements.push(...insertChunked(db, writeTable, davRows.map((row) => davOverrideInsert(row, master, ctx.userId, now, multipleReady, inheritedCalendarId)), 34));
+		if (davRows.length) statements.push(...insertChunked(db, writeTable, davRows.map((row) => davOverrideInsert(row, master, ctx.userId, now, multipleReady, targetCalendarId)), 34));
 		const occRows = (state.occurrenceOverrides ?? []).map((row) => ({
 			id: row.id,
 			eventId: existing.id,
@@ -1326,10 +1462,10 @@ export async function calendarEventSet(ctx: JmapAreaContext, args: Record<string
 		return { accountId: ctx.accountId, oldState: stateBefore.state, newState: stateBefore.state };
 	}
 
-	const [account, ownAddresses] = await Promise.all([loadCalendarAccount(ctx), calendarOwnAddresses(ctx)]);
+	const [account, ownAddresses, calendars] = await Promise.all([loadCalendarAccount(ctx), calendarOwnAddresses(ctx), loadCalendarList(ctx)]);
 	const ownSet = new Set(ownAddresses);
 	const now = wholeSecondNow();
-	const context = { ownAddresses, ownSet, account, now };
+	const context = { ownAddresses, ownSet, account, now, calendars };
 	const existingBundles = new Map<string, CalendarEventBundle>();
 	const updateIds = Object.keys(updateMap);
 	const destroySet = new Set(destroyIds);
@@ -1337,7 +1473,7 @@ export async function calendarEventSet(ctx: JmapAreaContext, args: Record<string
 	if (idsToLoad.length) {
 		const rows = await loadCalendarMastersByIds(ctx, idsToLoad);
 		const orderedRows = idsToLoad.map((id) => rows.get(id)).filter((row): row is CalendarEventRow => !!row);
-		const bundles = await loadCalendarEventBundles(ctx, orderedRows, { ownAddresses, accountTimeZone: account.timeZone });
+		const bundles = await loadCalendarEventBundles(ctx, orderedRows, { ownAddresses, accountTimeZone: account.timeZone, calendars });
 		for (const [id, bundle] of bundles) existingBundles.set(id, bundle);
 	}
 
@@ -1388,7 +1524,7 @@ export async function calendarEventSet(ctx: JmapAreaContext, args: Record<string
 			notDestroyed[id] = { type: "notFound", description: "Calendar event not found" };
 			continue;
 		}
-		const event = calendarEventFromBundle(ctx, bundle, { ownAddresses, accountTimeZone: account.timeZone });
+		const event = calendarEventFromBundle(ctx, bundle, { ownAddresses, accountTimeZone: account.timeZone, calendars });
 		candidates.push({ kind: "destroy", id, eventId: id, bundle, beforeSnapshot: snapshotOfBundle(bundle, event) });
 	}
 
@@ -1525,7 +1661,7 @@ export async function calendarEventSet(ctx: JmapAreaContext, args: Record<string
 	const destroyed: string[] = [];
 	for (const candidate of active.filter(isAccepted)) {
 		if (candidate.kind === "create") {
-			const event = eventFromState(ctx, candidate.state, { ownAddresses, accountTimeZone: account.timeZone });
+			const event = eventFromState(ctx, candidate.state, { ownAddresses, accountTimeZone: account.timeZone, calendars, calendarJmapId: candidate.calendarJmapId });
  			created[candidate.creationId] = {
  				id: candidate.eventId,
  				"@type": "Event",
@@ -1539,8 +1675,8 @@ export async function calendarEventSet(ctx: JmapAreaContext, args: Record<string
  				isDraft: event.isDraft,
  				...(candidate.autoOrganizer && event.organizerCalendarAddress ? { organizerCalendarAddress: event.organizerCalendarAddress } : {}),
  			};
- 		} else if (candidate.kind === "update") {
- 			const after = eventFromState(ctx, candidate.state, { ownAddresses, accountTimeZone: account.timeZone }) as Record<string, unknown>;
+		} else if (candidate.kind === "update") {
+			const after = eventFromState(ctx, candidate.state, { ownAddresses, accountTimeZone: account.timeZone, calendars, calendarJmapId: candidate.targetCalendarJmapId }) as Record<string, unknown>;
  			const before = candidate.existingEvent as Record<string, unknown>;
  			const clientTop = new Set(candidate.userPatchTop);
  			const changed: Record<string, unknown> = {};

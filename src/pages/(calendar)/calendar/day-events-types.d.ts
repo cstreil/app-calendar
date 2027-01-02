@@ -1,9 +1,10 @@
 import type { DragEvent, PointerEvent as ReactPointerEvent } from "react";
-import type { CalendarEvent, EventResizeEdge } from "./types";
+import type { CalendarEvent, CalendarListItem, EventResizeEdge } from "./types";
 
 export type DayEventsProps = {
 	day: Date;
 	events: CalendarEvent[];
+	calendars?: readonly CalendarListItem[] | null;
 	currentTime: number;
 	busy: boolean;
 	activeEventId: string | null;

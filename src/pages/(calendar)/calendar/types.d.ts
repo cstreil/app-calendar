@@ -36,6 +36,25 @@ export type CalendarEvent = {
   organizer?: string | null;
   /** Last invitation delivery state per guest address, persisted on the event and merged from the outbox. */
   inviteStatuses?: Record<string, { state: "pending" | "sent" | "refused" | "unknown" | "expired"; revision?: number; updatedAt?: number }>;
+  /** Calendar collection id; absent before the multiple-calendars migration has run. */
+  calendarId?: string | null;
+  /** True shows the calendar's colour; false shows the event's own colour. */
+  useCalendarColor?: boolean;
+};
+
+export type CalendarListItem = {
+  id: string;
+  slug: string;
+  jmapId: string;
+  name: string;
+  description: string | null;
+  color: string;
+  sortOrder: number;
+  isVisible: boolean;
+  inAvailability: boolean;
+  isDefault: boolean;
+  isBase: boolean;
+  eventCount: number;
 };
 
 export type CalendarView = "month" | "week" | "day" | "agenda";

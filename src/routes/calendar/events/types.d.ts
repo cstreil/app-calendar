@@ -32,4 +32,8 @@ export type CalendarEventInput = {
 	requestId?: string;
 	/** After a failed room: send the invitations anyway, without a link. */
 	sendWithoutVideo?: boolean;
+	/** Calendar collection id (or JMAP id or slug) of this user's calendars. On create omitted means the default, null the base calendar; on update omitted keeps it. */
+	calendarId?: string | null;
+	/** True shows the calendar's colour, false the event's own colour. On create omitted means true unless `color` is given; on update omitted keeps it unless `color` is given. */
+	useCalendarColor?: boolean;
 };

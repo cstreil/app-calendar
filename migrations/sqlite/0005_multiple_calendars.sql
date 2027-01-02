@@ -52,3 +52,65 @@ CREATE TRIGGER `dav_changes_calendar_options_ad` AFTER DELETE ON `calendar_optio
 	INSERT INTO dav_changes (collection_id, object_key, change_type)
 	VALUES ('cal:' || OLD.user_id, OLD.collection_id, 'updated');
 END;
+--> statement-breakpoint
+-- A changed event colour or colour flag makes a stored body stale; PUT writes its new hash afterwards.
+DROP TRIGGER IF EXISTS `dav_calendar_event_color_hash_au`;
+--> statement-breakpoint
+CREATE TRIGGER `dav_calendar_event_color_hash_au` AFTER UPDATE ON `calendar_events`
+WHEN OLD.color IS NOT NEW.color OR OLD.use_calendar_color IS NOT NEW.use_calendar_color BEGIN
+	UPDATE `dav_calendar_objects`
+	SET `rows_hash` = ''
+	WHERE `user_id` = NEW.user_id AND `id` = coalesce(NEW.dav_object_id, NEW.id);
+END;
+--> statement-breakpoint
+-- Changing a calendar's own colour stales stored bodies that still carry a COLOR, and logs those events updated.
+-- Bodies without a COLOR stay untouched, and events with their own colour keep theirs.
+DROP TRIGGER IF EXISTS `dav_calendar_collection_color_hash_ai`;
+--> statement-breakpoint
+DROP TRIGGER IF EXISTS `dav_calendar_collection_color_hash_au`;
+--> statement-breakpoint
+CREATE TRIGGER `dav_calendar_collection_color_hash_ai` AFTER INSERT ON `dav_collections`
+WHEN NEW.kind = 'calendar' AND NEW.color IS NOT NULL BEGIN
+	UPDATE `dav_calendar_objects`
+	SET `rows_hash` = ''
+	WHERE `user_id` = NEW.user_id
+		AND `id` IN (
+			SELECT obj.id FROM `dav_calendar_objects` obj
+			JOIN `calendar_events` ev ON ev.id = obj.id AND ev.user_id = obj.user_id
+			WHERE obj.user_id = NEW.user_id
+				AND ev.use_calendar_color = 1
+				AND UPPER(coalesce(obj.body, '')) LIKE '%COLOR:%'
+				AND (ev.calendar_id = NEW.id OR (NEW.id = 'cal:' || NEW.user_id AND ev.calendar_id IS NULL))
+		);
+	INSERT INTO `dav_changes` (collection_id, object_key, change_type)
+	SELECT 'cal:' || obj.user_id, obj.id, 'updated'
+	FROM `dav_calendar_objects` obj
+	JOIN `calendar_events` ev ON ev.id = obj.id AND ev.user_id = obj.user_id
+	WHERE obj.user_id = NEW.user_id
+		AND ev.use_calendar_color = 1
+		AND UPPER(coalesce(obj.body, '')) LIKE '%COLOR:%'
+		AND (ev.calendar_id = NEW.id OR (NEW.id = 'cal:' || NEW.user_id AND ev.calendar_id IS NULL));
+END;
+--> statement-breakpoint
+CREATE TRIGGER `dav_calendar_collection_color_hash_au` AFTER UPDATE ON `dav_collections`
+WHEN OLD.kind = 'calendar' AND NEW.kind = 'calendar' AND OLD.color IS NOT NEW.color BEGIN
+	UPDATE `dav_calendar_objects`
+	SET `rows_hash` = ''
+	WHERE `user_id` = NEW.user_id
+		AND `id` IN (
+			SELECT obj.id FROM `dav_calendar_objects` obj
+			JOIN `calendar_events` ev ON ev.id = obj.id AND ev.user_id = obj.user_id
+			WHERE obj.user_id = NEW.user_id
+				AND ev.use_calendar_color = 1
+				AND UPPER(coalesce(obj.body, '')) LIKE '%COLOR:%'
+				AND (ev.calendar_id = NEW.id OR (NEW.id = 'cal:' || NEW.user_id AND ev.calendar_id IS NULL))
+		);
+	INSERT INTO `dav_changes` (collection_id, object_key, change_type)
+	SELECT 'cal:' || obj.user_id, obj.id, 'updated'
+	FROM `dav_calendar_objects` obj
+	JOIN `calendar_events` ev ON ev.id = obj.id AND ev.user_id = obj.user_id
+	WHERE obj.user_id = NEW.user_id
+		AND ev.use_calendar_color = 1
+		AND UPPER(coalesce(obj.body, '')) LIKE '%COLOR:%'
+		AND (ev.calendar_id = NEW.id OR (NEW.id = 'cal:' || NEW.user_id AND ev.calendar_id IS NULL));
+END;

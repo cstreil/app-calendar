@@ -14,7 +14,7 @@ import {
 	removeRawProps, replaceRawProps, serializeRawCalendar, serializeRawComponent,
 } from "./jscalendar-ical";
 import { instantToLocalDateTime, jscalendarToRrule, localDateTimeToInstant, parseLocalDateTime, rruleToJscalendar } from "./jscalendar-rrule";
-import { isForbiddenOverridePath, pointerSegments, validateJscalendarEvent, validateOverridePatchObject } from "./jscalendar-validate";
+import { isForbiddenOverridePath, isIgnoredOverridePath, pointerSegments, validateJscalendarEvent, validateOverridePatchObject } from "./jscalendar-validate";
 import {
 	DAY_MS, DANGEROUS_KEYS, MAX_ALERTS, MAX_LINKS, MAX_LOCATIONS, MAX_OVERRIDE_KEYS, MAX_OVERRIDES, MAX_PARTICIPANTS, MAX_PATCH_KEYS,
 	MAX_PATCH_PATH, MAX_PATCH_SEGMENTS, MAX_UID, addDurationToInstant, cloneJson, dateOnlyDateTime, durationBetween, ensureUri,
@@ -236,6 +236,36 @@ function legacyFromParticipants(participants: Record<string, JscalendarParticipa
 		if (guests.length >= MAX_PARTICIPANTS) break;
 	}
 	return { attendees: JSON.stringify(guests), attendeeResponses: Object.keys(responses).length ? JSON.stringify(responses) : null };
+}
+
+/** The guests that belong to this occurrence's own ATTENDEE list: the previous list plus changed or new participants. */
+function overrideOwnParticipants(
+	masterParticipants: Record<string, JscalendarParticipant>,
+	fullParticipants: Record<string, JscalendarParticipant>,
+	existingRow: CalendarEventRow,
+): Record<string, JscalendarParticipant> {
+	const identities = new Set<string>();
+	if (existingRow.attendees) {
+		try {
+			const parsed = JSON.parse(existingRow.attendees) as unknown;
+			if (Array.isArray(parsed)) for (const value of parsed) if (typeof value === "string" && value) identities.add(lowerAddress(value));
+		} catch {
+			// Older rows may carry plain text; the participants map below is still authoritative.
+		}
+	}
+	const masterByIdentity = participantIdentityMap(masterParticipants);
+	for (const participant of Object.values(fullParticipants)) {
+		const identity = participantIdentity(participant);
+		if (!identity) continue;
+		const masterParticipant = masterByIdentity.get(identity);
+		if (!masterParticipant || !jsonEqual(masterParticipant, participant)) identities.add(identity);
+	}
+	const own: Record<string, JscalendarParticipant> = {};
+	for (const [id, participant] of Object.entries(fullParticipants)) {
+		const identity = participantIdentity(participant);
+		if (identity && identities.has(identity)) own[id] = participant;
+	}
+	return own;
 }
 
 function participantToAttendeeProps(participants: Record<string, JscalendarParticipant>, eol: string, organizerAddress?: string | null): RawIcsProperty[] {
@@ -728,29 +758,123 @@ const KNOWN_EVENT_PROPS = new Set([
 	"categories", "links", "freeBusyStatus", "priority", "locale", "iCalendar", "method",
 ]);
 
-function participantsPatch(master: Record<string, JscalendarParticipant>, override: Record<string, JscalendarParticipant>): Record<string, JscalendarParticipant> | null {
-	const byEmail = new Map<string, string>();
-	for (const [id, participant] of Object.entries(master)) {
-		const email = lowerAddress(participant.email ?? participant.calendarAddress ?? "");
-		if (email) byEmail.set(email, id);
-	}
-	const patch: Record<string, JscalendarParticipant> = {};
-	let next = Object.keys(master).length;
-	for (const [candidateId, participant] of Object.entries(override)) {
-		const email = lowerAddress(participant.email ?? participant.calendarAddress ?? "");
-		let id = byEmail.get(email);
-		if (!id) id = ID_CANDIDATE.test(candidateId) ? candidateId : `p${++next}`;
-		const before = master[id];
-		const partial: Record<string, unknown> = {};
-		for (const [key, value] of Object.entries(participant)) {
-			if (key === "calendarAddress" || key === "@type" || DANGEROUS_KEYS.has(key)) continue;
-			if (!before || JSON.stringify(before[key] ?? null) !== JSON.stringify(value ?? null)) partial[key] = value;
-		}
-		if (Object.keys(partial).length) patch[id] = partial as JscalendarParticipant;
-	}
-	return Object.keys(patch).length ? patch : null;
-}
 const ID_CANDIDATE = /^[A-Za-z0-9_-]{1,255}$/;
+
+function participantCalendarAddress(participant: JscalendarParticipant): string {
+	const raw = typeof participant.calendarAddress === "string" && participant.calendarAddress.trim()
+		? participant.calendarAddress
+		: typeof participant.email === "string" ? participant.email : "";
+	return raw ? ensureUri(raw) : "";
+}
+
+function normalizedParticipant(participant: JscalendarParticipant): JscalendarParticipant {
+	const out = cloneJson(participant) as JscalendarParticipant;
+	for (const key of Object.keys(out)) if (DANGEROUS_KEYS.has(key)) delete (out as Record<string, unknown>)[key];
+	out["@type"] = "Participant";
+	const address = participantCalendarAddress(out);
+	if (address && !out.calendarAddress) out.calendarAddress = address;
+	return out;
+}
+
+function nextParticipantId(used: Set<string>): string {
+	let index = 1;
+	while (used.has(`p${index}`)) index += 1;
+	return `p${index}`;
+}
+
+function participantIdByIdentity(map: Record<string, JscalendarParticipant>, identity: string): string | null {
+	if (!identity) return null;
+	for (const [id, participant] of Object.entries(map)) if (participantIdentity(participant) === identity) return id;
+	return null;
+}
+
+function mergedParticipant(before: JscalendarParticipant, patch: JscalendarParticipant): JscalendarParticipant {
+	const merged = { ...before, ...patch } as JscalendarParticipant;
+	// An override answer may repeat the whole participant object, but it never changes an existing address.
+	if (typeof before.calendarAddress === "string" && before.calendarAddress) merged.calendarAddress = before.calendarAddress;
+	if (typeof before.email === "string" && before.email) merged.email = before.email;
+	return normalizedParticipant(merged);
+}
+
+/** The effective participant map of one override: the master map merged with the override entries by identity. */
+function effectiveOverrideParticipantsMap(
+	master: Record<string, JscalendarParticipant>,
+	override: Record<string, JscalendarParticipant> | null | undefined,
+): Record<string, JscalendarParticipant> {
+	const result: Record<string, JscalendarParticipant> = {};
+	for (const [id, participant] of Object.entries(master)) if (isPlainObject(participant)) result[id] = normalizedParticipant(participant);
+	const used = new Set(Object.keys(result));
+	for (const [candidateId, raw] of Object.entries(override ?? {})) {
+		if (!isPlainObject(raw)) continue;
+		const participant = normalizedParticipant(raw as JscalendarParticipant);
+		const identity = participantIdentity(participant);
+		let id = participantIdByIdentity(result, identity);
+		if (!id && !identity && Object.hasOwn(result, candidateId)) id = candidateId;
+		if (id) {
+			result[id] = mergedParticipant(result[id]!, participant);
+			continue;
+		}
+		id = ID_CANDIDATE.test(candidateId) && !used.has(candidateId) ? candidateId : nextParticipantId(used);
+		used.add(id);
+		result[id] = participant;
+	}
+	return result;
+}
+
+/** Applies a participant patch map onto the previous effective override map, keeping existing addresses and ids. */
+function applyOverrideParticipantPatch(
+	previous: Record<string, JscalendarParticipant>,
+	patch: Record<string, unknown> | null | undefined,
+): Record<string, JscalendarParticipant> {
+	const result: Record<string, JscalendarParticipant> = {};
+	for (const [id, participant] of Object.entries(previous)) result[id] = normalizedParticipant(participant);
+	const used = new Set(Object.keys(result));
+	for (const [candidateId, raw] of Object.entries(patch ?? {})) {
+		if (!isPlainObject(raw)) continue;
+		const participant = normalizedParticipant(raw as JscalendarParticipant);
+		const identity = participantIdentity(participant);
+		if (Object.hasOwn(result, candidateId)) {
+			result[candidateId] = mergedParticipant(result[candidateId]!, participant);
+			continue;
+		}
+		const matchId = participantIdByIdentity(result, identity);
+		if (matchId) {
+			result[matchId] = mergedParticipant(result[matchId]!, participant);
+			continue;
+		}
+		const id = ID_CANDIDATE.test(candidateId) && !used.has(candidateId) ? candidateId : nextParticipantId(used);
+		used.add(id);
+		result[id] = participant;
+	}
+	return result;
+}
+
+/**
+ * The complete effective participant map for an override when it differs from the master, else null. JSCalendar
+ * replaces the whole participants map in an override patch, so partial entries are not sent to clients.
+ */
+function participantsPatch(master: Record<string, JscalendarParticipant>, override: Record<string, JscalendarParticipant>): Record<string, JscalendarParticipant> | null {
+	const effective = effectiveOverrideParticipantsMap(master, override);
+	return deepEqualJson(effective, master) ? null : effective;
+}
+
+function normalizeOverrideParticipantMaps(event: JscalendarEvent, existing?: JscalendarEvent): void {
+	if (!isPlainObject(event.recurrenceOverrides)) return;
+	const master = isPlainObject(event.participants) ? event.participants as Record<string, JscalendarParticipant> : {};
+	for (const [key, rawPatch] of Object.entries(event.recurrenceOverrides)) {
+		if (!isPlainObject(rawPatch)) continue;
+		const patch = rawPatch as Record<string, unknown>;
+		if (!isPlainObject(patch.participants)) continue;
+		const existingPatch = existing && isPlainObject(existing.recurrenceOverrides) && isPlainObject(existing.recurrenceOverrides[key])
+			? existing.recurrenceOverrides[key] as Record<string, unknown>
+			: null;
+		const previous = existingPatch && isPlainObject(existingPatch.participants) ? existingPatch.participants as Record<string, JscalendarParticipant> : {};
+		patch.participants = applyOverrideParticipantPatch(
+			effectiveOverrideParticipantsMap(master, previous),
+			patch.participants as Record<string, unknown>,
+		);
+	}
+}
 
 /** The wall-clock LocalDateTime written in an iCalendar DATE/DATE-TIME value, ignoring any DST resolution. */
 function rawLocalKeyFromIcs(rawValue: string, allDay: boolean): string | null {
@@ -1183,20 +1307,25 @@ export function calendarEventToJscalendar(input: CalendarEventInput, options: Js
 		const current = overrides[key];
 		if (current?.excluded === true) continue;
 		const guest = lowerAddress(row.guest);
-		let participantId: string | null = null;
-		for (const [id, participant] of Object.entries(masterParticipants)) {
-			const email = participantIdentity(participant);
-			if (email && email === guest) {
-				participantId = id;
-				break;
-			}
-		}
-		if (!participantId) continue;
 		const statusValue = String(row.status ?? "").toLowerCase();
 		const normalized = PARTSTAT_FROM_ICS[String(row.status ?? "").toUpperCase()] ?? (["needs-action", "accepted", "declined", "tentative", "delegated"].includes(statusValue) ? statusValue : null);
 		if (!normalized) continue;
 		const target = overrides[key] ?? {};
-		const existingParticipants = isPlainObject(target.participants) ? { ...(target.participants as Record<string, unknown>) } : {};
+		const existingParticipants = isPlainObject(target.participants)
+			? effectiveOverrideParticipantsMap(masterParticipants, target.participants as Record<string, JscalendarParticipant>) as unknown as Record<string, unknown>
+			: cloneJson(masterParticipants) as unknown as Record<string, unknown>;
+		let participantId: string | null = null;
+		for (const pool of [existingParticipants, masterParticipants] as Record<string, JscalendarParticipant>[]) {
+			for (const [id, participant] of Object.entries(pool)) {
+				const email = participantIdentity(participant);
+				if (email && email === guest) {
+					participantId = id;
+					break;
+				}
+			}
+			if (participantId) break;
+		}
+		if (!participantId) continue;
 		const previous = isPlainObject(existingParticipants[participantId]) ? existingParticipants[participantId] as Record<string, unknown> : {};
 		existingParticipants[participantId] = { ...previous, participationStatus: normalized };
 		target.participants = existingParticipants;
@@ -1211,10 +1340,12 @@ export function calendarEventToJscalendar(input: CalendarEventInput, options: Js
 		event.recurrenceOverrides = sorted;
 	}
 
-	const bodyColor = masterComponent ? firstPropValue(masterComponent, "COLOR") : "";
-	const rowColor = master.color ?? null;
-	const color = bodyColor && (!rowColor || rowColor === "blue") ? bodyColor : rowColor;
-	if (color) event.color = color;
+	if (master.useCalendarColor !== true) {
+		const bodyColor = masterComponent ? firstPropValue(masterComponent, "COLOR") : "";
+		const rowColor = master.color ?? null;
+		const color = bodyColor && (!rowColor || rowColor === "blue") ? bodyColor : rowColor;
+		if (color) event.color = color;
+	}
 
 	const bodyTransp = masterComponent ? firstPropValue(masterComponent, "TRANSP").toUpperCase() : "";
 	const rowFreeBusy = master.freeBusyStatus === "free" || master.freeBusyStatus === "busy" ? master.freeBusyStatus : null;
@@ -1744,18 +1875,6 @@ function locationsName(locations: unknown, mainLocationId?: unknown): string | n
 	return typeof location.name === "string" ? location.name : "";
 }
 
-function mergeParticipantPatch(master: Record<string, JscalendarParticipant>, patch: unknown): Record<string, JscalendarParticipant> {
-	const result: Record<string, JscalendarParticipant> = cloneJson(master);
-	if (!isPlainObject(patch)) return result;
-	for (const [id, partial] of Object.entries(patch)) {
-		if (!DANGEROUS_KEYS.has(id)) {
-			if (partial === null) delete result[id];
-			else if (isPlainObject(partial)) result[id] = { ...(result[id] ?? {}), ...cloneJson(partial) } as JscalendarParticipant;
-		}
-	}
-	return result;
-}
-
 function firstAlertReminderMinutes(alerts: unknown): number | null {
 	if (!isPlainObject(alerts)) return null;
 	for (const alert of Object.values(alerts)) {
@@ -1824,7 +1943,7 @@ function normalizeOverrideObject(patch: unknown): Record<string, unknown> {
 		if (DANGEROUS_KEYS.has(key)) continue;
 		if (key.includes("/") || key.startsWith("/")) {
 			const segments = pointerSegments(key);
-			if (!segments) continue;
+			if (!segments || isIgnoredOverridePath(segments)) continue;
 			setNested(result, segments, value);
 		} else result[key] = cloneJson(value);
 	}
@@ -1858,6 +1977,24 @@ function syncOverridesFromEvent(event: JscalendarEvent, input: CalendarEventInpu
 	for (const row of input.occurrenceOverrides ?? []) existingOcc.set(Number(row.occurrenceMs), row);
 	const existingResponses = new Map<string, CalendarOccurrenceResponseRow>();
 	for (const row of input.occurrenceResponses ?? []) existingResponses.set(`${Number(row.occurrenceMs)}:${lowerAddress(row.guest)}`, row);
+	const previousMasterRaw = input.master.participants ? safeJson<unknown>(input.master.participants, null) : null;
+	const newMasterIdentities = participantIdentityMap(masterParticipants);
+	const removedGuests = new Set<string>();
+	if (isPlainObject(previousMasterRaw)) {
+		for (const participant of Object.values(previousMasterRaw as Record<string, JscalendarParticipant>)) {
+			const identity = participantIdentity(participant);
+			if (identity && !newMasterIdentities.has(identity)) removedGuests.add(identity);
+		}
+	} else {
+		const oldAttendees = safeJson<unknown>(input.master.attendees, []);
+		if (Array.isArray(oldAttendees)) {
+			for (const value of oldAttendees) {
+				if (typeof value !== "string" || !value.trim()) continue;
+				const identity = lowerAddress(value);
+				if (identity && !newMasterIdentities.has(identity)) removedGuests.add(identity);
+			}
+		}
+	}
 
 	const excluded = new Set<number>();
 	const davOut = new Map<number, CalendarEventRow>();
@@ -1874,6 +2011,17 @@ function syncOverridesFromEvent(event: JscalendarEvent, input: CalendarEventInpu
 			excluded.add(ms);
 			continue;
 		}
+		const explicitFields = Object.keys(patch).filter((key) => key !== "participants");
+		let droppedGuestParticipant = false;
+		if (removedGuests.size && isPlainObject(patch.participants)) {
+			const filtered: Record<string, unknown> = {};
+			for (const [participantId, value] of Object.entries(patch.participants)) {
+				const identity = isPlainObject(value) ? participantIdentity(value as JscalendarParticipant) : null;
+				if (identity && removedGuests.has(identity)) droppedGuestParticipant = true;
+				else filtered[participantId] = value;
+			}
+			patch.participants = filtered;
+		}
 		const startsAtMs = typeof patch.start === "string" ? localDateTimeToInstant(patch.start, effectiveZone)?.getTime() ?? ms : ms;
 		const patchDuration = typeof patch.duration === "string" ? parseDurationParts(patch.duration) : null;
 		const durationParts = patchDuration && !patchDuration.negative ? patchDuration : times.durationParts;
@@ -1882,15 +2030,96 @@ function syncOverridesFromEvent(event: JscalendarEvent, input: CalendarEventInpu
 		const hasParticipants = isPlainObject(patch.participants) && Object.keys(patch.participants).length > 0;
 		const hasStatus = typeof patch.status === "string";
 		const hasAlerts = hasOwn(patch, "alerts");
-		const needsDav = existingDav.has(ms) || masterIsDav || hasStatus || hasParticipants || hasAlerts;
-		const isRdateLike = !hasOwn(patch, "start") && !hasOwn(patch, "title") && !hasOwn(patch, "description") && !hasOwn(patch, "locations") && !hasStatus && !hasParticipants && !hasAlerts;
-		if (!isRdateLike) excluded.add(ms);
 
 		const title = typeof patch.title === "string" ? patch.title : masterTitle;
 		const description = typeof patch.description === "string" ? patch.description : masterDescription;
 		const location = hasOwn(patch, "locations") ? locationsName(patch.locations, patch.mainLocationId ?? event.mainLocationId) ?? "" : masterLocation;
-		const participants = hasParticipants ? mergeParticipantPatch(masterParticipants, patch.participants) : cloneJson(masterParticipants);
-		const legacy = legacyFromParticipants(participants, organizerAddress);
+		const existingRow = existingDav.get(ms);
+		const previousParticipantsRaw = existingRow?.participants ? safeJson<unknown>(existingRow.participants, null) : null;
+		const previousEffective = cloneJson(effectiveOverrideParticipantsMap(masterParticipants, isPlainObject(previousParticipantsRaw) ? previousParticipantsRaw as Record<string, JscalendarParticipant> : null)) as Record<string, JscalendarParticipant>;
+		for (const participantId of Object.keys(previousEffective)) {
+			const identity = participantIdentity(previousEffective[participantId]!);
+			if (identity && removedGuests.has(identity)) delete previousEffective[participantId];
+		}
+		// The occurrence's own answers override the series answer for comparing a new answer.
+		for (const existingResponse of existingResponses.values()) {
+			if (Number(existingResponse.occurrenceMs) !== ms) continue;
+			const guest = lowerAddress(existingResponse.guest);
+			if (removedGuests.has(guest)) continue;
+			const status = normalizePartstat(existingResponse.status);
+			if (!status) continue;
+			for (const participant of Object.values(previousEffective)) {
+				if (participantIdentity(participant) !== guest) continue;
+				participant.participationStatus = status;
+				break;
+			}
+		}
+		const participants = hasParticipants ? applyOverrideParticipantPatch(previousEffective, patch.participants as Record<string, unknown>) : cloneJson(masterParticipants);
+		for (const participantId of Object.keys(participants)) {
+			const identity = participantIdentity(participants[participantId]!);
+			if (identity && removedGuests.has(identity)) delete participants[participantId];
+		}
+		const listedAddresses = new Set<string>();
+		for (const participant of Object.values(participants)) {
+			const address = participant.email ? lowerAddress(participant.email) : participant.calendarAddress ? lowerAddress(participant.calendarAddress) : "";
+			if (address) listedAddresses.add(address);
+		}
+		for (const [responseKey, existingResponse] of existingResponses) {
+			if (Number(existingResponse.occurrenceMs) !== ms) continue;
+			const guest = lowerAddress(existingResponse.guest);
+			if (removedGuests.has(guest)) continue;
+			if (listedAddresses.has(guest)) responseOut.set(responseKey, existingResponse);
+		}
+		if (hasParticipants) {
+			for (const participantId of new Set([...Object.keys(previousEffective), ...Object.keys(participants)])) {
+				const participant = participants[participantId];
+				if (!participant || typeof participant.participationStatus !== "string") continue;
+				const status = normalizePartstat(participant.participationStatus);
+				if (!status) continue;
+				const before = previousEffective[participantId];
+				const beforeStatus = before && typeof before.participationStatus === "string" ? normalizePartstat(before.participationStatus) : null;
+				const email = participant.email ? lowerAddress(participant.email) : participant.calendarAddress ? lowerAddress(participant.calendarAddress) : "";
+				if (!email) continue;
+				const responseKey = `${ms}:${email}`;
+				const previous = existingResponses.get(responseKey);
+				if (before && beforeStatus === status) {
+					if (previous) responseOut.set(responseKey, previous);
+					continue;
+				}
+				responseOut.set(responseKey, {
+					id: previous?.id ?? `${master.id}_resp_${ms}_${email}`,
+					eventId: master.id,
+					occurrenceMs: ms,
+					guest: email,
+					status,
+					updatedAt: previous?.updatedAt ?? master.updatedAt,
+				});
+			}
+		}
+		const hasResponseRowsForMs = [...responseOut.values()].some((row) => Number(row.occurrenceMs) === ms);
+		const participantsDifferFromMaster = (() => {
+			let count = 0;
+			for (const participant of Object.values(participants)) {
+				const identity = participantIdentity(participant);
+				if (!identity) continue;
+				count++;
+				const masterParticipant = newMasterIdentities.get(identity);
+				if (!masterParticipant || !jsonEqual(masterParticipant, participant)) return true;
+			}
+			return count !== newMasterIdentities.size;
+		})();
+		if (removedGuests.size && droppedGuestParticipant) {
+			if (!participantsDifferFromMaster && explicitFields.length === 0 && !hasResponseRowsForMs) {
+				delete overrides[key];
+				continue;
+			}
+			overrides[key] = patch as JscalendarPatchObject;
+		}
+		const isRdateLike = !hasOwn(patch, "start") && !hasOwn(patch, "title") && !hasOwn(patch, "description") && !hasOwn(patch, "locations") && !hasStatus && !hasParticipants && !hasAlerts;
+		if (!isRdateLike) excluded.add(ms);
+		const needsDav = existingDav.has(ms) || masterIsDav || hasStatus || hasParticipants || hasAlerts;
+		const legacyParticipants = existingRow ? overrideOwnParticipants(masterParticipants, participants, existingRow) : participants;
+		const legacy = legacyFromParticipants(legacyParticipants, organizerAddress);
 		const overrideStatus = hasStatus ? String(patch.status) : masterStatus;
 		const overrideAlerts = hasAlerts ? (isPlainObject(patch.alerts) ? patch.alerts : {}) : masterAlerts;
 		const alertsJson = Object.keys(overrideAlerts).length ? JSON.stringify(overrideAlerts) : null;
@@ -1983,27 +2212,6 @@ function syncOverridesFromEvent(event: JscalendarEvent, input: CalendarEventInpu
 				updatedAt: existing?.updatedAt ?? master.updatedAt,
 			};
 			occOut.set(ms, row);
-		}
-		if (hasParticipants) {
-			for (const [participantId, partial] of Object.entries(patch.participants as Record<string, unknown>)) {
-				if (!isPlainObject(partial) || typeof partial.participationStatus !== "string") continue;
-				const participant = masterParticipants[participantId];
-				if (!participant) continue;
-				const email = participant.email ? lowerAddress(participant.email) : participant.calendarAddress ? lowerAddress(participant.calendarAddress) : "";
-				if (!email) continue;
-				const status = normalizePartstat(partial.participationStatus);
-				if (!status) continue;
-				const responseKey = `${ms}:${email}`;
-				const previous = existingResponses.get(responseKey);
-				responseOut.set(responseKey, {
-					id: previous?.id ?? `${master.id}_resp_${ms}_${email}`,
-					eventId: master.id,
-					occurrenceMs: ms,
-					guest: email,
-					status,
-					updatedAt: previous?.updatedAt ?? master.updatedAt,
-				});
-			}
 		}
 	}
 	return {
@@ -2113,8 +2321,25 @@ function appendEventComponent(doc: RawIcsDocument, component: RawIcsComponent): 
 
 type DateLineOpts = { preserveUnknownTzid?: boolean; preserveTzid?: boolean; tzidOverride?: string };
 
+export function deepEqualJson(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (a === null || b === null || a === undefined || b === undefined || typeof a !== "object" || typeof b !== "object") return false;
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+		return a.every((value, index) => deepEqualJson(value, b[index]));
+	}
+	const left = a as Record<string, unknown>;
+	const right = b as Record<string, unknown>;
+	const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+	for (const key of keys) {
+		if (!Object.hasOwn(left, key) || !Object.hasOwn(right, key)) return false;
+		if (!deepEqualJson(left[key], right[key])) return false;
+	}
+	return true;
+}
+
 function jsonEqual(a: unknown, b: unknown): boolean {
-	return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+	return deepEqualJson(a ?? null, b ?? null);
 }
 
 function eventZoneOf(event: JscalendarEvent): string | null {
@@ -2929,8 +3154,14 @@ function updateMasterFields(
 		const created = typeof event.created === "string" ? parseUtcDateTime(event.created) : null;
 		if (created) setRawValueProp(masterComp, "CREATED", formatIcsUtc(created), eol);
 	}
-	if ((oldEvent.sequence ?? null) !== (event.sequence ?? null) && typeof event.sequence === "number") {
-		setRawValueProp(masterComp, "SEQUENCE", String(Math.max(0, Math.floor(event.sequence))), eol);
+	if (typeof event.sequence === "number") {
+		// A received invitation keeps its invite_sequence (event.sequence for non-origin events); rewrite a body that drifted.
+		const desired = String(Math.max(0, Math.floor(event.sequence)));
+		const current = firstRawProp(masterComp, "SEQUENCE")?.value.trim();
+		const sequenceChanged = (oldEvent.sequence ?? null) !== (event.sequence ?? null);
+		if (current === undefined ? sequenceChanged && event.sequence !== 0 : current !== desired) {
+			setRawValueProp(masterComp, "SEQUENCE", desired, eol);
+		}
 	}
 	if ((oldEvent.uid ?? "") !== (event.uid ?? "") && typeof event.uid === "string" && event.uid) setRawValueProp(masterComp, "UID", event.uid, eol);
 	updateMasterRecurrenceDateLines(masterComp, event, oldAllDay, Boolean(event.showWithoutTime), eol, zoneChanged, allDayChanged);
@@ -2954,7 +3185,8 @@ function normalizeKeyLocal(key: string, allDay: boolean): string {
 }
 
 function effectiveOverrideParticipants(event: JscalendarEvent, masterParticipants: Record<string, JscalendarParticipant>, patch: Record<string, unknown>): Record<string, JscalendarParticipant> {
-	return isPlainObject(patch.participants) ? mergeParticipantPatch(masterParticipants, patch.participants) : masterParticipants;
+	if (!isPlainObject(patch.participants)) return masterParticipants;
+	return applyOverrideParticipantPatch(effectiveOverrideParticipantsMap(masterParticipants, null), patch.participants as Record<string, unknown>);
 }
 
 function effectiveOverrideAlerts(event: JscalendarEvent, masterAlerts: unknown, patch: Record<string, unknown>): Record<string, unknown> {
@@ -3092,13 +3324,13 @@ function updateExistingOverride(
 	const oldParticipants = effectiveOverrideParticipants(oldEvent, oldMasterParticipants, oldPatch);
 	const newParticipants = effectiveOverrideParticipants(event, newMasterParticipants, newPatch);
 	const explicitParticipantIds = isPlainObject(newPatch.participants) ? Object.keys(newPatch.participants) : [];
+	const oldByIdentity = participantIdentityMap(oldParticipants);
 	const allowedAdds = new Set<string>();
-	for (const id of explicitParticipantIds) {
-		const participant = newParticipants[id];
-		if (participant) {
-			const identity = participantIdentity(participant);
-			if (identity) allowedAdds.add(identity);
-		}
+	for (const participant of Object.values(newParticipants)) {
+		const identity = participantIdentity(participant);
+		if (!identity) continue;
+		const oldParticipant = oldByIdentity.get(identity);
+		if (!oldParticipant || !jsonEqual(oldParticipant, participant)) allowedAdds.add(identity);
 	}
 	const participantsDiffer = !jsonEqual(oldParticipants, newParticipants) || explicitParticipantIds.length > 0;
 	if (participantsDiffer) {
@@ -3143,13 +3375,14 @@ function createOverrideComponent(
 	updateEventDateLines(comp, synthetic, overrideTimes, eol, { startChanged: true, durationChanged: true, zoneChanged: false, allDayChanged: false }, opts);
 	const masterParticipants = isPlainObject(event.participants) ? event.participants as Record<string, JscalendarParticipant> : {};
 	const newParticipants = effectiveOverrideParticipants(event, masterParticipants, patch);
+	const masterByIdentity = participantIdentityMap(masterParticipants);
 	const allowedAdds = new Set<string>();
 	if (isPlainObject(patch.participants)) {
 		for (const id of Object.keys(patch.participants)) {
 			const participant = newParticipants[id];
 			if (participant) {
 				const identity = participantIdentity(participant);
-				if (identity) allowedAdds.add(identity);
+				if (identity && !masterByIdentity.has(identity)) allowedAdds.add(identity);
 			}
 		}
 	}
@@ -3371,6 +3604,11 @@ function mergeBodyWithEvent(
 		ensureVtimezone(doc, event, times.startsAt.getUTCFullYear());
 		return serializeRawCalendar(doc);
 	}
+	const existingOverrideSequences = new Map<RawIcsComponent, string | null>();
+	for (const component of events) {
+		if (component === masterComp) continue;
+		existingOverrideSequences.set(component, firstRawProp(component, "SEQUENCE")?.value.trim() ?? null);
+	}
 	const oldTimes = timesFromEvent(oldEvent, accountZone);
 	const oldZone = eventZoneOf(oldEvent);
 	const newZone = eventZoneOf(event);
@@ -3486,6 +3724,25 @@ function mergeBodyWithEvent(
 		const oldPatch = oldOverrides[key];
 		const newPatch = newOverrides[key] ?? oldPatch ?? {};
 		updateExistingOverride(component, key, oldEvent, event, oldPatch ?? {}, newPatch, oldMasterParticipants, newMasterParticipants, oldMasterAlerts, newMasterAlerts, accountZone, eol, preserveUnknownTzid);
+	}
+	if (typeof event.sequence === "number") {
+		const desired = String(Math.max(0, Math.floor(event.sequence)));
+		for (const component of rawChildren(doc.root, "VEVENT")) {
+			if (component === masterComp) continue;
+			if (existingOverrideSequences.has(component)) {
+				// An existing occurrence keeps its own number; the series number never lowers or raises it.
+				const original = existingOverrideSequences.get(component) ?? null;
+				const sequenceProp = firstRawProp(component, "SEQUENCE");
+				if (original === null) {
+					if (sequenceProp) removeRawProps(component, ["SEQUENCE"]);
+				} else if (!sequenceProp || sequenceProp.value.trim() !== original) {
+					setRawValueProp(component, "SEQUENCE", original, eol);
+				}
+				continue;
+			}
+			const sequenceProp = firstRawProp(component, "SEQUENCE");
+			if (sequenceProp && sequenceProp.value.trim() !== desired) setRawValueProp(component, "SEQUENCE", desired, eol);
+		}
 	}
 	void changed;
 	void patch;
@@ -3800,7 +4057,12 @@ export function applyCalendarEventPatch(input: CalendarEventInput, patch: Jscale
 			continue;
 		}
 		if (top === "calendarIds") {
-			if (value === null || JSON.stringify(value) !== JSON.stringify(existing.calendarIds ?? null)) invalid.push("calendarIds");
+			const valid = segments.length === 1 && isPlainObject(value) && Object.keys(value).length === 1 && Object.values(value)[0] === true;
+			if (!valid) {
+				invalid.push("calendarIds");
+				continue;
+			}
+			entries.push({ segments, value });
 			continue;
 		}
 		if (top === "uid") {
@@ -3854,7 +4116,9 @@ export function applyCalendarEventPatch(input: CalendarEventInput, patch: Jscale
 					}
 				} else {
 					const rest = segments.slice(2);
-					if (isForbiddenOverridePath(rest) || (rest[0] === "participants" && rest.includes("calendarAddress"))) {
+					// JSCalendar 2.0 ignores a direct participants/*/calendarAddress pointer in an override.
+					if (isIgnoredOverridePath(rest)) continue;
+					if (isForbiddenOverridePath(rest)) {
 						invalid.push("recurrenceOverrides");
 						continue;
 					}
@@ -3996,10 +4260,11 @@ export function applyCalendarEventPatch(input: CalendarEventInput, patch: Jscale
 			changed.add("recurrenceOverrides");
 		}
 	}
+	normalizeOverrideParticipantMaps(next, existing);
 	const issues = validateJscalendarEvent(next, {
 		forWrite: true,
 		existing,
-		calendarId: options.calendarId ?? input.calendarId,
+		calendarId: changed.has("calendarIds") ? undefined : options.calendarId ?? input.calendarId,
 		properties: changed,
 	});
 	if (issues.length) return { ok: false, error: { type: "invalidProperties", properties: issueProperties(issues), description: issues[0].description } };
@@ -4024,9 +4289,11 @@ export function applyCalendarEventPatch(input: CalendarEventInput, patch: Jscale
 			}
 		}
 	}
-	const sync = changed.has("recurrenceOverrides") || changed.has("timeZone") || changed.has("showWithoutTime") ? syncOverridesFromEvent(next, input, times) : null;
+	const sync = changed.has("recurrenceOverrides") || changed.has("participants") || changed.has("timeZone") || changed.has("showWithoutTime") ? syncOverridesFromEvent(next, input, times) : null;
 	const full = fullRowFields(next, input, options, times);
 	const master: CalendarEventRow = { ...input.master };
+	const colorPatch = Object.entries(patch).find(([key]) => pointerSegments(key)?.[0] === "color");
+	if (colorPatch) master.useCalendarColor = colorPatch[1] === null || colorPatch[1] === undefined;
 	for (const prop of changed) {
 		if (prop === "recurrenceOverrides") {
 			if (sync) master.excludedOccurrences = sync.excludedOccurrences;
@@ -4075,11 +4342,10 @@ export function createCalendarEventState(eventInput: JscalendarEvent, options: J
 	const next = cloneJson(eventInput) as JscalendarEvent;
 	const now = options.now ?? new Date();
 	const id = options.id ?? (typeof next.id === "string" && next.id ? next.id : crypto.randomUUID());
-	let userId = options.userId;
+	const userId = options.userId;
 	const requestedCalendarIds = next.calendarIds;
 	const firstCalendar = isPlainObject(requestedCalendarIds) && Object.keys(requestedCalendarIds).length === 1 ? Object.keys(requestedCalendarIds)[0] : undefined;
 	const calendarId = options.calendarId ?? (userId ? `cal-${userId}` : undefined) ?? firstCalendar;
-	if (!userId && calendarId && calendarId.startsWith("cal-")) userId = calendarId.slice(4);
 	if (calendarId && requestedCalendarIds !== undefined && requestedCalendarIds !== null) {
 		const valid = isPlainObject(requestedCalendarIds) && Object.keys(requestedCalendarIds).length === 1 && requestedCalendarIds[calendarId] === true;
 		if (!valid) return { ok: false, error: { type: "invalidProperties", properties: ["calendarIds"], description: "calendarIds must name this calendar" } };
@@ -4107,6 +4373,7 @@ export function createCalendarEventState(eventInput: JscalendarEvent, options: J
 	if (next.uid.length > MAX_UID) invalid.push("uid");
 	if (invalid.length) return { ok: false, error: { type: "invalidProperties", properties: invalid } };
 	if (combinedLimitExceeded(next)) return { ok: false, error: { type: "invalidProperties", properties: ["recurrenceOverrides", "participants"], description: "too many recurrenceOverrides with participants" } };
+	normalizeOverrideParticipantMaps(next);
 	const preIssues = validateJscalendarEvent(next, { forWrite: true, calendarId, enforceDateRange: true });
 	if (preIssues.length) return { ok: false, error: { type: "invalidProperties", properties: issueProperties(preIssues), description: preIssues[0].description } };
 	const accountZone = normalizeTimeZone(options.accountTimeZone);

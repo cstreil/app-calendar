@@ -11,7 +11,7 @@ export type JscalendarValidateOptions = {
 	/** True for CalendarEvent/set create/update: read-only properties are refused and immutable ones compared with `existing`. */
 	forWrite?: boolean;
 	parseOutput?: boolean;
-	/** The one calendar id (cal-<userId>) allowed in calendarIds. */
+	/** The one calendar id allowed in calendarIds when the caller enforces a target (create/base path). */
 	calendarId?: string;
 	/** The stored event before an update, for immutable property checks. */
 	existing?: JscalendarEvent;
@@ -65,16 +65,17 @@ const validCalendarAddress = (value: unknown): boolean => {
 const validText = (value: unknown, max = 1_048_576): boolean => typeof value === "string" && value.length <= max && !/[\u0000\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value);
 const validBooleanMap = (value: unknown): boolean => isPlainObject(value) && Object.keys(value).length <= 500 && Object.entries(value).every(([key, flag]) => key.length > 0 && key.length <= 1024 && flag === true);
 
+/** A direct participants/*&#47;calendarAddress pointer in an override is ignored (jscalendarbis section 3.3.4). */
+export function isIgnoredOverridePath(segments: string[]): boolean {
+	return segments[0] === "participants" && segments.length >= 3 && segments[2] === "calendarAddress";
+}
+
 /** Forbidden pointers inside one recurrenceOverrides patch value (jscal-bis section 3.3.4). */
 export function isForbiddenOverridePath(segments: string[]): boolean {
 	if (!segments.length) return false;
 	const first = segments[0];
 	if (FORBIDDEN_OVERRIDE.has(first)) return true;
 	if (first === "excluded" && segments.length > 1) return true;
-	if (first === "participants") {
-		if (segments.includes("calendarAddress")) return true;
-		if (segments.length === 0) return true;
-	}
 	if (first === "recurrenceRule" || first === "recurrenceOverrides") return true;
 	return false;
 }
@@ -104,6 +105,22 @@ export function pointerSegments(path: string): string[] | null {
 		segments.push(decoded);
 	}
 	return segments;
+}
+
+function validateParticipantPatch(value: unknown, path: string, issues: ValidationIssue[]): void {
+	if (!isPlainObject(value)) {
+		issues.push({ property: path, description: "participant must be an object" });
+		return;
+	}
+	if (value["@type"] !== undefined && value["@type"] !== "Participant") issues.push({ property: path, description: "invalid @type" });
+	if (value.name !== undefined && !validText(value.name, 1000)) issues.push({ property: path, description: "name must be a string" });
+	if (value.email !== undefined && (typeof value.email !== "string" || !validText(value.email, 320) || !validMailAddress(value.email))) issues.push({ property: path, description: "invalid email" });
+	if (value.calendarAddress !== undefined && !validCalendarAddress(value.calendarAddress)) issues.push({ property: path, description: "invalid calendarAddress" });
+	if (value.participationStatus !== undefined && !validEnumValue(value.participationStatus, PARTICIPATION_STATUSES)) issues.push({ property: path, description: "invalid participationStatus" });
+	if (value.isOwner !== undefined && typeof value.isOwner !== "boolean") issues.push({ property: path, description: "invalid isOwner" });
+	if (value.expectReply !== undefined && typeof value.expectReply !== "boolean") issues.push({ property: path, description: "invalid expectReply" });
+	if (value.scheduleSequence !== undefined && !isNonNegativeInt(value.scheduleSequence)) issues.push({ property: path, description: "invalid scheduleSequence" });
+	if (value.scheduleUpdated !== undefined && !parseUtcDateTime(value.scheduleUpdated)) issues.push({ property: path, description: "invalid scheduleUpdated" });
 }
 
 function validateParticipant(value: unknown, path: string, issues: ValidationIssue[]): void {
@@ -349,10 +366,7 @@ export function validateOverridePatchObject(patch: unknown, prefix: string, issu
 			continue;
 		}
 		if (segments[0] === "participants") {
-			if (segments.includes("calendarAddress")) {
-				issues.push({ property: "recurrenceOverrides", description: "participants/*/calendarAddress is forbidden in overrides" });
-				continue;
-			}
+			if (isIgnoredOverridePath(segments)) continue;
 			if (segments.length === 1) {
 				if (value !== null && !isPlainObject(value)) issues.push({ property: "recurrenceOverrides", description: "invalid override participants" });
 				else if (isPlainObject(value)) {
@@ -361,9 +375,7 @@ export function validateOverridePatchObject(patch: unknown, prefix: string, issu
 							issues.push({ property: "recurrenceOverrides", description: "invalid override participant" });
 							continue;
 						}
-						if (Object.keys(partial).some((field) => field === "calendarAddress")) issues.push({ property: "recurrenceOverrides", description: "participants/*/calendarAddress is forbidden in overrides" });
-						if (partial.participationStatus !== undefined && !PARTICIPATION_STATUSES.has(String(partial.participationStatus))) issues.push({ property: "recurrenceOverrides", description: "invalid participationStatus" });
-						if (partial.isOwner !== undefined && typeof partial.isOwner !== "boolean") issues.push({ property: "recurrenceOverrides", description: "invalid isOwner" });
+						validateParticipantPatch(partial, `recurrenceOverrides/${id}`, issues);
 					}
 				}
 				continue;
@@ -372,10 +384,11 @@ export function validateOverridePatchObject(patch: unknown, prefix: string, issu
 				const field = segments[segments.length - 1];
 				if (segments.length === 2) {
 					if (value !== null && !isPlainObject(value)) issues.push({ property: "recurrenceOverrides", description: "invalid override participant" });
-					else if (isPlainObject(value) && hasOwnSafe(value, "calendarAddress")) issues.push({ property: "recurrenceOverrides", description: "participants/*/calendarAddress is forbidden in overrides" });
-				}
-				if (field === "participationStatus" && value !== null && !PARTICIPATION_STATUSES.has(String(value))) issues.push({ property: "recurrenceOverrides", description: "invalid participationStatus" });
-				if (field === "isOwner" && value !== null && typeof value !== "boolean") issues.push({ property: "recurrenceOverrides", description: "invalid isOwner" });
+					else if (isPlainObject(value)) validateParticipantPatch(value, "recurrenceOverrides", issues);
+				} else if (field === "calendarAddress") {
+					continue;
+				} else if (field === "participationStatus" && value !== null && !PARTICIPATION_STATUSES.has(String(value))) issues.push({ property: "recurrenceOverrides", description: "invalid participationStatus" });
+				else if (field === "isOwner" && value !== null && typeof value !== "boolean") issues.push({ property: "recurrenceOverrides", description: "invalid isOwner" });
 				continue;
 			}
 		}

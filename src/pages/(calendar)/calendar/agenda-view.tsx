@@ -7,8 +7,8 @@ import { useLanguage } from "@mailflare/plugin-sdk/host/components/language-prov
 import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Spinner } from "@mailflare/plugin-sdk/host/design-system";
 import { isTypingInInput, useShortcuts } from "@mailflare/plugin-sdk/host/components/shortcuts";
 import { formatUserDate, getUserTimeZone, zonedDateFields } from "@mailflare/plugin-sdk/host/lib/time/utils";
-import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import type { Translator } from "@mailflare/plugin-sdk/host/lib/i18n/utils";
+import { eventDisplayColor, eventIsVisible, visibleEvents } from "./event-color";
 import { displayStoredAttendee } from "../../../system/lib/calendar/stored-attendees";
 import { useAgendaData, findAgendaEvent } from "./agenda-data";
 import {
@@ -20,9 +20,10 @@ import {
   dateOfDayNumber, dayNumberOf, defaultSelectedRow, findAnchor, isAgendaEventPast, rowIndexAt,
   rowIndexForDay, type AgendaAnchor, type AgendaRow,
 } from "./agenda-rows";
+import { resolveAgendaLink } from "./agenda-window";
 import { dateKey, formatEventRange, isPendingInvite } from "./utils";
 import type { CalendarOccurrenceOverride, CalendarOccurrenceResponse } from "./utils";
-import type { CalendarEvent } from "./types";
+import type { CalendarEvent, CalendarListItem } from "./types";
 import { AgendaDetails, AgendaDetailsEmpty } from "./agenda-details";
 import {
   applyInviteOutcome, clearInviteResult, inviteSuccessMessageKey, resultForMessage, retryInviteAnswer,
@@ -42,9 +43,10 @@ export type AgendaEditContext = {
 };
 
 type AgendaViewProps = {
-  today: Date;
-  currentTime: number;
-  eventsVersion: number;
+	today: Date;
+	currentTime: number;
+	eventsVersion: number;
+	calendars?: readonly CalendarListItem[] | null;
   ownAddresses: readonly string[];
   eventFromUrl?: string | null;
   onEventOpened?: () => void;
@@ -78,18 +80,19 @@ function DayHeader({ day, todayDay, t }: { day: number; todayDay: number; t: Tra
 }
 
 function AgendaRowItem({
-  row, top, selected, tabbable, todayDay, nowText, nowMs, t, onChoose, onFocusRow,
+	row, top, selected, tabbable, todayDay, nowText, nowMs, t, calendars, onChoose, onFocusRow,
 }: {
-  row: AgendaRow;
-  top: number;
-  selected: boolean;
-  tabbable: boolean;
-  todayDay: number;
-  nowText: string;
-  nowMs: number;
-  t: Translator;
-  onChoose: (row: AgendaRow) => void;
-  onFocusRow: (row: AgendaRow) => void;
+	row: AgendaRow;
+	top: number;
+	selected: boolean;
+	tabbable: boolean;
+	todayDay: number;
+	nowText: string;
+	nowMs: number;
+	t: Translator;
+	calendars?: readonly CalendarListItem[] | null;
+	onChoose: (row: AgendaRow) => void;
+	onFocusRow: (row: AgendaRow) => void;
 }) {
   if (row.kind === "end") {
     return (
@@ -112,7 +115,7 @@ function AgendaRowItem({
       : event.inviteMessageId && event.organizer ? t("calendar.agenda.invitesYou", { name: displayStoredAttendee(event.organizer) })
       : ""
     : "";
-  const color = event ? normalizeCalendarColor(event.color) : "";
+  const color = event ? eventDisplayColor(event, calendars) : "";
   const rowDate = dateOfDayNumber(row.day);
   const todayDate = dateOfDayNumber(todayDay);
   const dateLabel = formatUserDate(rowDate, {
@@ -187,7 +190,7 @@ function AgendaRowItem({
 }
 
 export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function AgendaView({
-  today, currentTime, eventsVersion, ownAddresses, eventFromUrl, onEventOpened, onTopDayChange, onEdit, onDelete, onAnswered,
+  today, currentTime, eventsVersion, calendars, ownAddresses, eventFromUrl, onEventOpened, onTopDayChange, onEdit, onDelete, onAnswered,
 }, ref) {
   const { t } = useLanguage();
   const { shortcutsEnabled } = useShortcuts();
@@ -200,15 +203,21 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
   const nowText = useMemo(() => formatUserDate(new Date(currentTime), { hour: "numeric", minute: "2-digit" }), [currentTime]);
   const data = useAgendaData(today, eventsVersion);
   const { jumpDay, clearJumpDay, loadRange, jumpToDay, retry: retryLoad, overrides, occurrenceResponses, failedJumpTarget } = data;
+  const [revealedEvent, setRevealedEvent] = useState<CalendarEvent | null>(null);
+  const shownEvents = useMemo(() => {
+    const visible = visibleEvents(data.events, calendars);
+    if (!revealedEvent || visible.some((event) => event.id === revealedEvent.id)) return visible;
+    return [...visible, revealedEvent];
+  }, [data.events, calendars, revealedEvent]);
   const built = useMemo(() => buildAgendaRows({
-    events: data.events,
+    events: shownEvents,
     loadedStart: data.loadedStart,
     loadedEnd: data.loadedEnd,
     windowStart: windowBounds.start,
     windowEnd: windowBounds.end,
     todayDay,
     nowMinute,
-  }), [data.events, data.loadedStart, data.loadedEnd, windowBounds.start, windowBounds.end, todayDay, nowMinute]);
+  }), [shownEvents, data.loadedStart, data.loadedEnd, windowBounds.start, windowBounds.end, todayDay, nowMinute]);
 
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -355,15 +364,20 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
     }
   }, [isWide, mobileEventId]);
 
-  // Open a linked event from the agenda's own data, loading the synced window to find a far one.
-  const hasRows = built.rows.length > 0;
+  // Open a linked event from the agenda's own data, loading the synced window to find a far one. The helper waits
+  // until the calendar list exists, so a hidden calendar's event is revealed as hidden from the first attempt.
   useEffect(() => {
-    if (!eventFromUrl) {
+    const source = resolveAgendaLink({ eventFromUrl, calendars, events: data.events, revealedEvent, match: matchAgendaEvent });
+    if (source.kind === "idle") {
       handledEventUrlRef.current = null;
       lookupEventUrlRef.current = null;
       return;
     }
-    if (handledEventUrlRef.current === eventFromUrl || !hasRows) return;
+    if (source.kind === "wait-calendars" || !eventFromUrl) return;
+    if (handledEventUrlRef.current === eventFromUrl) return;
+    const revealIfHidden = (event: CalendarEvent) => {
+      setRevealedEvent(eventIsVisible(event, calendars) ? null : event);
+    };
     const markNotFound = () => {
       handledEventUrlRef.current = eventFromUrl;
       lookupEventUrlRef.current = null;
@@ -376,9 +390,9 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
       const result = jumpToDay(targetDay);
       setPendingOpen((current) => current?.eventId === event.id ? pendingAfterJumpResult(current, result) : current);
     };
-    const loadedMatch = matchAgendaEvent(builtEventsRef.current, eventFromUrl);
-    if (loadedMatch) {
-      openPending(loadedMatch, dayNumberOf(new Date(loadedMatch.startsAt)));
+    if (source.kind === "local") {
+      revealIfHidden(source.event);
+      openPending(source.event, dayNumberOf(new Date(source.event.startsAt)));
       return;
     }
     if (lookupEventUrlRef.current === eventFromUrl) return;
@@ -389,6 +403,7 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
       if (!found) { markNotFound(); return; }
       const targetDay = dayNumberOf(new Date(found.startsAt));
       if (targetDay < windowBounds.start || targetDay >= windowBounds.end) { markNotFound(); return; }
+      revealIfHidden(found);
       openPending(found, targetDay);
     }).catch(() => {
       // A network error is a load error, not "not found"; the lookup ref prevents retrying it in a loop.
@@ -398,7 +413,13 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
       cancelled = true;
       if (lookupEventUrlRef.current === eventFromUrl && handledEventUrlRef.current !== eventFromUrl) lookupEventUrlRef.current = null;
     };
-  }, [eventFromUrl, hasRows, jumpToDay, today, t, windowBounds.end, windowBounds.start]);
+  }, [eventFromUrl, jumpToDay, today, t, calendars, data.events, revealedEvent, windowBounds.end, windowBounds.start]);
+
+  // A revealed hidden-calendar event stays only while it is the selected one; choosing another hides it again.
+  useEffect(() => {
+    if (!revealedEvent || effectivePending) return;
+    if (selectedId && selectedId !== revealedEvent.id && mobileEventId !== revealedEvent.id) setRevealedEvent(null);
+  }, [effectivePending, mobileEventId, revealedEvent, selectedId]);
 
   const ensureChunks = useMemo(() => {
     return () => {
@@ -875,6 +896,7 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
                     nowText={nowText}
                     nowMs={currentTime}
                     t={t}
+                    calendars={calendars}
                     onChoose={chooseRow}
                     onFocusRow={selectFocusedRow}
                   />
@@ -911,6 +933,7 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
             key={selectedEvent.inviteMessageId ?? selectedEvent.id}
             event={selectedEvent}
             today={today}
+            calendars={calendars}
             occurrenceResponses={occurrenceResponses}
             ownAddresses={ownAddresses}
             inviteResult={resultForMessage(inviteResults, selectedEvent.inviteMessageId)}
@@ -941,6 +964,7 @@ export const AgendaView = forwardRef<AgendaViewHandle, AgendaViewProps>(function
               variant="dialog"
               event={mobileEvent}
               today={today}
+              calendars={calendars}
               occurrenceResponses={occurrenceResponses}
               ownAddresses={ownAddresses}
               inviteResult={resultForMessage(inviteResults, mobileEvent.inviteMessageId)}

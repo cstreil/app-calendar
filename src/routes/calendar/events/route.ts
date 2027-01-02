@@ -10,14 +10,14 @@ import { SuppressedRecipientError, suppressedRecipientBody } from "@mailflare/pl
 import { planScheduling, deliverScheduling } from "../../../system/lib/calendar/scheduling";
 import { inviteStatusesForEvents } from "../../../system/lib/calendar/outbox";
 import { buildParticipantsJson, calendarEventColumns, calendarMultipleReady, calendarSchemaReady, defaultCalendarUid } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { CalendarNotFoundError, storedCalendarIdForWrite } from "@mailflare/plugin-sdk/host/lib/calendar/calendars";
 import { insertCalendarEvent, runCalendarBatch } from "@mailflare/plugin-sdk/host/lib/calendar/write-service";
 import { normalizeCalendarRecipients } from "@mailflare/plugin-sdk/host/lib/calendar/invite-rules";
-import { normalizeCalendarColor } from "@mailflare/plugin-sdk/host/lib/calendar/colors";
 import { normalizeReminderMinutes } from "@mailflare/plugin-sdk/host/lib/calendar/reminder-utils";
 import { DEFAULT_REPEAT_DAYS, normalizeCalendarRepeat, normalizeCalendarRepeatDays, normalizeRepeatInterval, normalizeRepeatWeek, normalizeRepeatWeekday } from "@mailflare/plugin-sdk/host/lib/calendar/recurrence";
 import { parseRepeatUntil } from "../../../system/lib/calendar/repeat-fields";
 import type { CalendarEventInput } from "./types";
-import { parseEventRange } from "./utils";
+import { parseEventRange, storedEventColor } from "./utils";
 import { getRequestTimeZone, normalizeTimeZone } from "@mailflare/plugin-sdk/host/lib/time/utils";
 import { chunkIds } from "../../../system/lib/calendar/chunks";
 import { authorizeCalendarRequest, calendarKeyCanSendInvitations } from "@mailflare/plugin-sdk/host/lib/calendar/api-auth";
@@ -105,6 +105,24 @@ async function postHandler(request: Request) {
 			throw error;
 		}
 	}
+	const db = getDb(env);
+	const schemaReady = await calendarSchemaReady(env);
+	const multipleReady = schemaReady && await calendarMultipleReady(env);
+	if (input.calendarId !== undefined && input.calendarId !== null && typeof input.calendarId !== "string") return NextResponse.json({ error: "Invalid calendar", code: "invalidInput" }, { status: 400 });
+	if (input.useCalendarColor !== undefined && typeof input.useCalendarColor !== "boolean") return NextResponse.json({ error: "Invalid calendar colour choice", code: "invalidInput" }, { status: 400 });
+	let targetCalendarId: string | null | undefined;
+	if (multipleReady && input.calendarId !== undefined) {
+		try {
+			targetCalendarId = await storedCalendarIdForWrite(db, user.id, input.calendarId);
+		} catch (caught) {
+			if (caught instanceof CalendarNotFoundError) return NextResponse.json({ error: "Calendar not found", code: "notFound" }, { status: 404 });
+			throw caught;
+		}
+	}
+	// The flag records that the caller chose a colour; it is never guessed from the stored value.
+	const useCalendarColor = multipleReady
+		? typeof input.useCalendarColor === "boolean" ? input.useCalendarColor : input.color === undefined
+		: undefined;
 	// A room for the event (Video Calls). Done before the event is stored, under a request id that survives retries.
 	let eventId = newId("evt");
 	let meeting: MeetingLink | null = null;
@@ -131,9 +149,8 @@ async function postHandler(request: Request) {
 		}
 	}
 	const description = meeting ? withJoinLine(input.description?.trim() ?? "", meeting.joinUrl) : input.description?.trim() ?? "";
-	const schemaReady = await calendarSchemaReady(env);
 	const organizer = input.from?.trim() || null;
-	const event = { id: eventId, userId: user.id, mailboxId: input.mailboxId ?? null, title: input.title.trim(), description, location: input.location?.trim() ?? "", attendees: JSON.stringify(attendees), color: normalizeCalendarColor(input.color), repeat, repeatDays: JSON.stringify(repeatDays), repeatAnchorDay: repeat === "monthly" && Number.isInteger(input.repeatAnchorDay) && input.repeatAnchorDay! >= 1 && input.repeatAnchorDay! <= 31 ? input.repeatAnchorDay : null, repeatInterval, repeatWeekday, repeatWeek, repeatUntil, allDay: input.allDay === true, eventSequence: 0, reminderMinutes: normalizeReminderMinutes(input.reminderMinutes), startsAt, endsAt };
+	const event = { id: eventId, userId: user.id, mailboxId: input.mailboxId ?? null, title: input.title.trim(), description, location: input.location?.trim() ?? "", attendees: JSON.stringify(attendees), color: storedEventColor(input.color), repeat, repeatDays: JSON.stringify(repeatDays), repeatAnchorDay: repeat === "monthly" && Number.isInteger(input.repeatAnchorDay) && input.repeatAnchorDay! >= 1 && input.repeatAnchorDay! <= 31 ? input.repeatAnchorDay : null, repeatInterval, repeatWeekday, repeatWeek, repeatUntil, allDay: input.allDay === true, eventSequence: 0, reminderMinutes: normalizeReminderMinutes(input.reminderMinutes), startsAt, endsAt, ...(multipleReady ? { calendarId: targetCalendarId, useCalendarColor } : {}) };
 	const savedEvent = {
 		...event,
 		timeZone: input.timeZone ? normalizeTimeZone(input.timeZone) : getRequestTimeZone(request, user.timeZone),
@@ -161,9 +178,8 @@ async function postHandler(request: Request) {
 	if (planned && !planned.ok) {
 		return NextResponse.json({ error: planned.setError.description ?? "The invitation could not be scheduled" }, { status: planned.setError.type === "forbidden" ? 403 : 422 });
 	}
-	const db = getDb(env);
 	const statements: unknown[] = [];
-	await insertCalendarEvent(db, user.id, savedEvent, { schemaReady, batch: statements });
+	const inserted = await insertCalendarEvent(db, user.id, savedEvent, { schemaReady, multipleReady, batch: statements });
 	if (planned?.ok) statements.push(...planned.statements);
 	// The event row and its outbox rows commit or roll back together.
 	await runCalendarBatch(db, statements);
@@ -175,8 +191,9 @@ async function postHandler(request: Request) {
 		const delivered = await deliverScheduling(env, planned.planId, { allowedMailboxIds: key?.mailboxIds ?? null });
 		inviteErrors = delivered.failed.map((entry) => entry.recipient);
 	}
+	const responseEvent = multipleReady ? { ...savedEvent, calendarId: inserted.calendarId ?? null, useCalendarColor: inserted.useCalendarColor ?? true } : savedEvent;
 	return NextResponse.json({
-		event: savedEvent,
+		event: responseEvent,
 		...(inviteErrors.length ? { inviteErrors } : {}),
 		...(input.videoCall === true ? { meeting: meeting ? { status: "ready", joinUrl: meeting.joinUrl } : { status: "failed", error: meetingFailure, invitationsHeld: holdInvites } } : {}),
 	});

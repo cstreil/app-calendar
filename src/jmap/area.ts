@@ -1,5 +1,5 @@
 import type { JmapAreaAdapter } from "@mailflare/plugin-sdk/host/lib/jmap/area";
-import { calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
+import { calendarMultipleReady, calendarSchemaReady } from "@mailflare/plugin-sdk/host/lib/calendar/uid";
 import { calendarChanges, calendarGet, calendarSet } from "./calendar";
 import {
 	CALENDARS_CAPABILITY,
@@ -27,13 +27,14 @@ import {
 async function calendarAccountCapability(ctx: Parameters<JmapAreaAdapter["accountCapability"]>[0]): Promise<Record<string, unknown> | null> {
 	if (ctx.auth.user?.calendarEnabled === false) return null;
 	if (!(await calendarSchemaReady(ctx.db))) return null;
+	const multipleReady = await calendarMultipleReady(ctx.db);
 	return {
 		maxCalendarsPerEvent: CALENDAR_LIMITS.maxCalendarsPerEvent,
 		minDateTime: CALENDAR_LIMITS.minDateTime,
 		maxDateTime: CALENDAR_LIMITS.maxDateTime,
 		maxExpandedQueryDuration: CALENDAR_LIMITS.maxExpandedQueryDuration,
 		maxParticipantsPerEvent: CALENDAR_LIMITS.maxParticipantsPerEvent,
-		mayCreateCalendar: CALENDAR_LIMITS.mayCreateCalendar,
+		mayCreateCalendar: multipleReady && ctx.auth.mailboxIds === null,
 	};
 }
 
